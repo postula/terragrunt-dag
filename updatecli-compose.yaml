@@ -5,22 +5,22 @@ policies:
     values:
       - updatecli/values.d/scm.yaml
   - name: Update Updatecli policies
-    policy: ghcr.io/updatecli/policies/updatecli/autodiscovery:0.8.1@sha256:f8edda1a6cbf0d7274e2b847ede29fc4dc70dd5302ccb8575ae21b069cc0d8a0
+    policy: ghcr.io/updatecli/policies/updatecli/autodiscovery:0.10.0@sha256:c5e2e144aeb8132741c208c77fa0aaae80eb6e1e608c78f618dc29ee8cc582a1
     values:
       - updatecli/values.d/scm.yaml
       - updatecli/values.d/updatecli-compose.yaml
   - name: Rust
-    policy: ghcr.io/updatecli/policies/autodiscovery/cargo:0.9.1@sha256:237c49b0541ad1a5ce9bcdfef0a525dd47ff854436dee61985b56f2c981c828d
+    policy: ghcr.io/updatecli/policies/autodiscovery/cargo:0.11.0@sha256:e38c109e268e0dae3a4c46a5dc2f0b0f4300c273b58b8dafdafd6de597744f34
     values:
       - updatecli/values.d/scm.yaml
   - name: Update githubactions
-    policy: ghcr.io/updatecli/policies/autodiscovery/githubaction:0.4.1@sha256:869b676074f9fee7edd5d488140a12c3b09a5f8a175f12f26ea85a4f8bd0a9d1
+    policy: ghcr.io/updatecli/policies/autodiscovery/githubaction:0.6.0@sha256:a0f7051be30e59efa1d9419e5469be6379b3a8746ccd125c7af250711d1d6ca3
     values:
       - updatecli/values.d/scm.yaml
       - updatecli/values.d/digest.yaml
       - updatecli/values.d/githubactions.yaml
   - name: Update precommit
-    policy: ghcr.io/updatecli/policies/autodiscovery/precommit:0.4.1@sha256:c8a92f49f7d79363c1549d0f536afeb56d331bfaf64aef5b528dec2c60bb7129
+    policy: ghcr.io/updatecli/policies/autodiscovery/precommit:0.6.0@sha256:1c9a54accb2c8d143540cd148c987762930ac314a3f88332d2cf090c03d94559
     values:
       - updatecli/values.d/scm.yaml
       - updatecli/values.d/digest.yaml
