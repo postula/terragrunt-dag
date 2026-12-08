@@ -20,7 +20,7 @@ policies:
       - updatecli/values.d/digest.yaml
       - updatecli/values.d/githubactions.yaml
   - name: Update precommit
-    policy: ghcr.io/updatecli/policies/autodiscovery/precommit:0.5.0@sha256:3c58e03ca6a0124054191eb500be0b3a53bd202df2ca73bd32b7fb73bf956888
+    policy: ghcr.io/updatecli/policies/autodiscovery/precommit:0.6.0@sha256:1c9a54accb2c8d143540cd148c987762930ac314a3f88332d2cf090c03d94559
     values:
       - updatecli/values.d/scm.yaml
       - updatecli/values.d/digest.yaml
