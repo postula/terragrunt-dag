@@ -22,7 +22,7 @@
 
   [dependencies.serde]
     features = ["derive"]
-    version = "1.0.229"
+    version = "1.0.230"
 
 [dev-dependencies]
   rstest = "0.29.1"
