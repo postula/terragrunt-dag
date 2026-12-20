@@ -120,7 +120,7 @@ jobs:
           fi
         shell: bash
       - name: Upload release archive
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           # Explicit: on a workflow_dispatch re-run github.ref is the branch,
           # not the tag, and the action cannot infer the release to upload to.
