@@ -123,13 +123,21 @@ terragrunt-dag ./live --format gha --base-ref origin/main \
 
 The CLI expands the merge base in a temporary directory using a private Git
 index. It matches generated units by repository-relative directory and selects
-new units, units whose source changed and units whose evaluated `values` changed.
+new units, units whose source changed and units whose **consumed inputs** changed.
 Module files, includes, explicit watches and files inside a unit still count.
 Dependents follow the usual cascade unless you pass `--cascade-dependencies=false`.
 
-Comparison covers the **whole object**. If every unit receives a map of all
-services, editing one entry selects every recipient, even when its module reads
-only one key. Pass each unit its own slice of the map for narrower selection.
+For example, two units can receive the same `services` map. If one reads
+`values.services.api.size` and the other reads `values.services.web.size`,
+changing only the API size selects the first unit directly. The CLI inspects
+both revisions, including nested blocks, templates, literal string indexes,
+literal `lookup` keys and statically resolved HCL includes. Reads in either
+branch of a conditional count.
+
+Passing a subtree such as `values.services` compares that entire subtree.
+Dynamic indexing, forwarding all of `values`, reading `terragrunt.values.hcl`
+or an unresolved include can require comparing the whole object for that
+unit. A shared include that exports all values makes every recipient a reader.
 
 The flag uses the built-in HCL evaluator. A missing merge base, tracked edits,
 an unreadable base stack or an evaluation failure warns and selects all units.

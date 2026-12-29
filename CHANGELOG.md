@@ -10,8 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `--compare-stack-values` with `--format gha --base-ref` compares generated
-  units with the merge base by source and evaluated inputs. File watches and
-  dependency cascading still apply ([#65](https://github.com/postula/terragrunt-dag/issues/65)).
+  units with the merge base by source and the evaluated keys each unit reads.
+  Uncertain reads retain broader comparison. File watches and dependency
+  cascading still apply ([#65](https://github.com/postula/terragrunt-dag/issues/65)).
 - `seal-plans` creates a manifest and review digest for saved Terragrunt plans.
   It records the source revision, tree, deployment target, expiry, unit
   dependencies and SHA-256 checksums.
