@@ -22,7 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Refreshed compatible Rust dependencies while retaining Rust 1.91.1 support.
+- Updated Rust dependencies, including `hcl-rs` 0.20.4, `walkdir` 3.1.1 and
+  `rstest` 0.29.1, while retaining Rust 1.91.1 support. Library callers
+  passing HCL types to the public API need the corresponding `hcl-rs` version.
 - Switched YAML serialization to `yaml_serde` to remove the unmaintained
   `unsafe-libyaml` dependency ([RUSTSEC-2024-0449](https://rustsec.org/advisories/RUSTSEC-2024-0449.html)).
   For library callers, `Output::to_yaml` and `OutputError::YamlError` now
