@@ -65,6 +65,7 @@ pub struct ResolveContext {
     pub stack_file: Option<Utf8PathBuf>,
     /// Cached repo root (lazily computed)
     repo_root: OnceCell<Option<Utf8PathBuf>>,
+    pub(crate) comparing: bool,
 }
 
 impl ResolveContext {
@@ -81,6 +82,7 @@ impl ResolveContext {
             file_io_seen: None,
             stack_file: None,
             repo_root: OnceCell::new(),
+            comparing: false,
         }
     }
 
@@ -98,6 +100,7 @@ impl ResolveContext {
             file_io_seen: None,
             stack_file: None,
             repo_root: OnceCell::new(),
+            comparing: false,
         }
     }
 

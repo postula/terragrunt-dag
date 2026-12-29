@@ -29,6 +29,7 @@ struct AmbientState {
     config_dir: Option<String>,
     parent_dir: Option<String>,
     strict: bool,
+    comparing: bool,
     eval_report: Option<Rc<RefCell<EvalReport>>>,
     file_io_seen: Option<FileIoSeen>,
     stack_file: Option<Utf8PathBuf>,
@@ -56,6 +57,7 @@ fn snapshot_from(resolve_ctx: &ResolveContext) -> AmbientState {
         config_dir: Some(resolve_ctx.config_dir.to_string()),
         parent_dir: resolve_ctx.parent_dir.as_ref().map(|p| p.to_string()),
         strict: resolve_ctx.options.strict,
+        comparing: resolve_ctx.comparing,
         eval_report: resolve_ctx.eval_report.clone(),
         file_io_seen: resolve_ctx.file_io_seen.clone(),
         stack_file: resolve_ctx.stack_file.clone(),
@@ -177,8 +179,8 @@ fn register_terragrunt_stubs(ctx: &mut Context<'_>) {
     // Common HCL/Terraform builtins that frequently appear in real-world
     // stack files. They are not semantically modelled here; we only need
     // their evaluation to succeed so the surrounding expression can return.
-    ctx.declare_func("jsonencode", FuncDef::builder().param(ParamType::Any).build(stub_string_func));
-    ctx.declare_func("yamlencode", FuncDef::builder().param(ParamType::Any).build(stub_string_func));
+    ctx.declare_func("jsonencode", FuncDef::builder().param(ParamType::Any).build(jsonencode_func));
+    ctx.declare_func("yamlencode", FuncDef::builder().param(ParamType::Any).build(yamlencode_func));
     ctx.declare_func("jsondecode", FuncDef::builder().param(ParamType::String).build(jsondecode_stub));
     ctx.declare_func("yamldecode", FuncDef::builder().param(ParamType::String).build(yamldecode_stub));
     ctx.declare_func("file", FuncDef::builder().param(ParamType::String).build(file_stub));
@@ -240,7 +242,18 @@ fn register_terragrunt_stubs(ctx: &mut Context<'_>) {
     ctx.declare_func("pathexpand", FuncDef::builder().param(ParamType::String).build(passthrough_string_func));
 }
 
-fn stub_string_func(_args: hcl::eval::FuncArgs) -> Result<Value, String> {
+fn jsonencode_func(args: hcl::eval::FuncArgs) -> Result<Value, String> {
+    // Comparison needs an input-sensitive representation even for encoded objects.
+    if AMBIENT.with(|cell| cell.borrow().comparing) {
+        return serde_json::to_string(&args[0]).map(Value::String).map_err(|e| e.to_string());
+    }
+    Ok(Value::String(String::new()))
+}
+
+fn yamlencode_func(args: hcl::eval::FuncArgs) -> Result<Value, String> {
+    if AMBIENT.with(|cell| cell.borrow().comparing) {
+        return yaml_serde::to_string(&args[0]).map(Value::String).map_err(|e| e.to_string());
+    }
     Ok(Value::String(String::new()))
 }
 
@@ -315,6 +328,9 @@ fn get_parent_terragrunt_dir_func(_args: hcl::eval::FuncArgs) -> Result<Value, S
 }
 
 fn false_func(_args: hcl::eval::FuncArgs) -> Result<Value, String> {
+    if AMBIENT.with(|cell| cell.borrow().comparing) {
+        record_file_io_failure("fileexists");
+    }
     Ok(Value::Bool(false))
 }
 
@@ -910,6 +926,9 @@ pub fn evaluate_locals(body: &hcl::Body, values: &Value, resolve_ctx: &ResolveCo
         }
     }
 
+    if resolve_ctx.comparing && !pending.is_empty() {
+        return Err("unresolved stack locals".into());
+    }
     Ok(Value::Object(locals_obj))
 }
 
