@@ -48,6 +48,23 @@ impl Repo {
         repo
     }
 
+    fn example(name: &str) -> Self {
+        let repo = Self::empty();
+        let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join(name);
+        for entry in walkdir::WalkDir::new(&example).into_iter().filter_entry(|e| {
+            !matches!(e.file_name().to_str(), Some(".git" | ".terragrunt-stack" | ".terragrunt-cache" | ".terraform"))
+        }) {
+            let entry = entry.unwrap();
+            if entry.file_type().is_file() {
+                let relative = entry.path().strip_prefix(&example).unwrap();
+                repo.write(relative.to_str().unwrap(), &fs::read_to_string(entry.path()).unwrap());
+            }
+        }
+        repo.write(".gitignore", ".terragrunt-stack/\n");
+        repo.commit();
+        repo
+    }
+
     fn new(root: &str) -> Self {
         let repo = Self::empty();
         repo.write("live/terragrunt.stack.hcl", root);
@@ -794,16 +811,7 @@ unit "second" {
 
 #[test]
 fn local_paths_example_selects_only_consumers_and_dependents() {
-    let repo = Repo::empty();
-    let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/local-paths");
-    for entry in walkdir::WalkDir::new(&example) {
-        let entry = entry.unwrap();
-        if entry.file_type().is_file() {
-            let relative = entry.path().strip_prefix(&example).unwrap();
-            repo.write(relative.to_str().unwrap(), &fs::read_to_string(entry.path()).unwrap());
-        }
-    }
-    repo.commit();
+    let repo = Repo::example("local-paths");
 
     for (path, direct, cascade) in [
         ("charts/web/templates/configmap.yaml", &["web"][..], &["checks", "web"][..]),
@@ -831,7 +839,7 @@ fn nested_values_keep_literal_edges_when_an_unrelated_input_fails() {
         "stacks/group/terragrunt.stack.hcl",
         &CHILD.replace(
             "values = { region = values.region }",
-            r#"values = merge({ label = values.region }, { links = { db = "../store" }, runtime = values.unknown })"#,
+            r#"values = merge({ links = { db = "../store" } }, { label = values.region, runtime = values.unknown })"#,
         ),
     );
     repo.write("modules/app/terragrunt.hcl", "dependencies {\n paths = [values.links.db]\n}");
@@ -903,4 +911,179 @@ fn malformed_stack_cannot_emit_a_flat_matrix_or_strict_graph() {
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
     }
+}
+
+const GENERATED: &str = "--generated-values";
+const GENERATED_BASE: &str = "--generated-base";
+const GROUP: &str = "live/.terragrunt-stack/group";
+const GENERATED_APP: &str = "live/.terragrunt-stack/group/.terragrunt-stack/app/terragrunt.values.hcl";
+
+fn runtime_stack() -> Repo {
+    let repo = Repo::example("generated-values");
+    repo.git(&["branch", "base"]);
+    repo
+}
+
+fn materialize(repo: &Repo, name: &str) {
+    for (source, target) in [
+        ("stacks/group/terragrunt.stack.hcl", "terragrunt.stack.hcl"),
+        ("modules/app/terragrunt.hcl", ".terragrunt-stack/app/terragrunt.hcl"),
+        ("modules/other/terragrunt.hcl", ".terragrunt-stack/other/terragrunt.hcl"),
+        ("modules/store/terragrunt.hcl", ".terragrunt-stack/store/terragrunt.hcl"),
+    ] {
+        repo.write(&format!("{GROUP}/{target}"), &fs::read_to_string(repo.0.path().join(source)).unwrap());
+    }
+    repo.write(&format!("{GROUP}/terragrunt.values.hcl"), &format!("data = {{ name = \"{name}\" }}\n"));
+    let root = repo.0.path().canonicalize().unwrap();
+    repo.write(
+        &format!("{GROUP}/.terragrunt-stack/store/terragrunt.values.hcl"),
+        &format!("directory = \"{}\"\n", root.display()),
+    );
+    repo.write(GENERATED_APP, &format!("name = \"{name}\"\nlinks = {{ db = \"store\" }}\n"));
+}
+
+fn generated_pair() -> (Repo, Repo) {
+    let repo = runtime_stack();
+    let base = Repo(tempfile::Builder::new().prefix("base with spaces ").tempdir().unwrap());
+    repo.git(&["clone", "-q", "--local", ".", base.0.path().to_str().unwrap()]);
+    materialize(&repo, "before");
+    materialize(&base, "before");
+    (repo, base)
+}
+
+#[test]
+fn generated_comparison_normalizes_roots_and_preserves_cascades() {
+    let (repo, base) = generated_pair();
+    let args = [COMPARE, GENERATED_BASE, base.0.path().to_str().unwrap()];
+    assert!(!repo.run(&[COMPARE, GENERATED]).status.success());
+    assert!(repo.check(&[COMPARE], ALL).contains("treating all units as changed"));
+    repo.check(&args, &[]);
+    repo.write("runtime.json", r#"{"name":"after"}"#);
+    repo.commit();
+    materialize(&repo, "after");
+    repo.check(&args, &["app"]);
+    repo.write("modules/store/main.tf", "# edited");
+    repo.commit();
+    repo.check(&[GENERATED, DIRECT], &["store"]);
+    repo.check(&[GENERATED, "--strict"], &["app", "store"]);
+    repo.check(&args, &["app", "store"]);
+    repo.check(&[args[0], args[1], args[2], DIRECT], &["app", "store"]);
+}
+
+#[test]
+fn generated_base_uncertainty_never_suppresses_changes() {
+    let (repo, base) = generated_pair();
+    let args = [COMPARE, GENERATED_BASE, base.0.path().to_str().unwrap()];
+    fs::remove_file(base.0.path().join(GENERATED_APP)).unwrap();
+    assert!(repo.check(&args, ALL).contains("merge-base stack evaluation failed"));
+    materialize(&base, "before");
+    base.write("runtime.json", r#"{"name":"dirty"}"#);
+    assert!(repo.check(&args, ALL).contains("tracked files differ"));
+    base.commit();
+    assert!(repo.check(&args, ALL).contains("independent checkout"));
+    assert!(repo.check(&[COMPARE, GENERATED_BASE, "."], ALL).contains("independent checkout"));
+}
+
+#[test]
+fn generated_data_cannot_supply_expressions_or_escape_the_checkout() {
+    let repo = runtime_stack();
+    materialize(&repo, "before");
+    for attr in [
+        r#"name = run_cmd("private-marker")"#,
+        r#"name = "${get_env(\"private-marker\")}""#,
+        r#"name = "${1 + 2}""#,
+        r#"name = { k = "private-marker", k = "again" }"#,
+        r#"name = "unterminated private-marker"#,
+        r#"name = { (get_env("private-marker")) = 1 }"#,
+    ] {
+        repo.write(GENERATED_APP, &format!("links = {{ db = \"store\" }}\n{attr}\n"));
+        let output = repo.run(&[GENERATED]);
+        assert!(!output.status.success(), "{attr}");
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-marker"));
+    }
+    repo.write(GENERATED_APP, "links = { db = \"../../../../../../outside\" }\n");
+    assert!(!repo.run(&[GENERATED]).status.success());
+    fs::remove_file(repo.0.path().join(GENERATED_APP)).unwrap();
+    assert!(!repo.run(&[GENERATED]).status.success());
+    materialize(&repo, "before");
+    repo.write(
+        "live/terragrunt.stack.hcl",
+        "unit \"bad\" {\n path = \"../../outside\"\n source = \"../modules/app\"\n}",
+    );
+    assert!(!repo.run(&[GENERATED]).status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn generated_values_reject_file_and_parent_symlinks() {
+    use std::os::unix::fs::symlink;
+    let repo = runtime_stack();
+    materialize(&repo, "before");
+    for path in [GENERATED_APP, GROUP] {
+        let path = repo.0.path().join(path);
+        let target = path.with_extension("moved");
+        fs::rename(&path, &target).unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(!repo.run(&[GENERATED]).status.success());
+        fs::remove_file(&path).unwrap();
+        fs::rename(&target, &path).unwrap();
+    }
+}
+
+#[test]
+fn generated_comparison_keeps_git_arguments_and_hcl_data_inert() {
+    let (repo, base) = generated_pair();
+    let dir = base.0.path().to_str().unwrap();
+    repo.write(
+        GENERATED_APP,
+        r#"name = "$${run_cmd(\"unused\")} $(echo inert)"
+links = { db = "store" }
+"#,
+    );
+    repo.check(&[COMPARE, GENERATED_BASE, dir], &["app"]);
+    for arg in ["--base-ref=--output=unexpected", "--base-ref=base; echo bad > unexpected"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_terragrunt-dag"))
+            .current_dir(repo.0.path())
+            .args(["live", "--format", "gha", COMPARE, GENERATED_BASE, dir, arg])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("treating all units as changed"));
+        assert!(!repo.0.path().join("unexpected").exists());
+    }
+}
+
+#[test]
+fn generated_inputs_cannot_redirect_a_dependency_through_a_symlink_or_missing_unit() {
+    let repo = runtime_stack();
+    materialize(&repo, "before");
+    repo.write(GENERATED_APP, "links = { db = \"absent\" }\n");
+    assert!(!repo.run(&[GENERATED]).status.success());
+    #[cfg(unix)]
+    {
+        let units = repo.0.path().join(GROUP).join(".terragrunt-stack");
+        std::os::unix::fs::symlink(units.join("store"), units.join("absent")).unwrap();
+        assert!(!repo.run(&[GENERATED]).status.success());
+    }
+}
+
+#[test]
+fn runtime_locals_do_not_erase_static_edges_or_execute_commands() {
+    let repo = runtime_stack();
+    let stack = fs::read_to_string(repo.0.path().join("live/terragrunt.stack.hcl")).unwrap();
+    repo.write(
+        "live/terragrunt.stack.hcl",
+        &stack.replace(r#"file("${get_repo_root()}/runtime.json")"#, r#"run_cmd("touch", "unexpected")"#),
+    );
+    repo.commit();
+    repo.git(&["branch", "-f", "base"]);
+    repo.write("modules/store/main.tf", "# edited");
+    repo.commit();
+    repo.check(&[], &["app", "store"]);
+    assert!(!repo.run(&["--strict"]).status.success());
+    materialize(&repo, "before");
+    repo.check(&[GENERATED], &["app", "store"]);
+    assert!(!repo.0.path().join("unexpected").exists());
+    assert!(!repo.0.path().join("live/unexpected").exists());
 }

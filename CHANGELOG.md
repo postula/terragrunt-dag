@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `--generated-values` reads literal values from a freshly generated local
+  stack. `--generated-base` compares two generated checkouts at HEAD and the
+  Git merge base without executing stack commands.
 - Change detection follows local files and directories outside the scan
   directory, including Helm charts, templates, policies and scripts. It
   recognizes Terraform and Terragrunt file functions and explicit read markers.
@@ -26,6 +29,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `report` renders sanitized plan results or an apply journal as a JSON
   summary and ordered Markdown pages. It groups changes by environment,
   lists failures and destructive changes first, and collapses unchanged units.
+
+### Fixed
+
+- Preserve independent dependency paths when runtime inputs are unavailable.
+  Resolve computed dependency lists, `compact`, local lookups and interpolated
+  relative paths. Repeated literal object keys retain their last value.
+- Reject incomplete stacks in matrix generation and missing dependency paths
+  in strict scans and saved-plan promotion. The example workflow passes
+  matrix fields to the shell as data.
 
 ### Changed
 

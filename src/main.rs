@@ -79,7 +79,7 @@ struct Cli {
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set, global = true)]
     cascade_dependencies: bool,
 
-    /// Exit with error if cycles are detected (default: false, only warn)
+    /// Reject cycles, evaluation failures and incomplete dependency graphs
     #[arg(long, default_value_t = false, global = true)]
     strict: bool,
 
@@ -92,6 +92,14 @@ struct Cli {
     /// Compare evaluated stack inputs at the merge base and HEAD (requires --format gha and --base-ref)
     #[arg(long, requires = "base_ref")]
     compare_stack_values: bool,
+
+    /// Bind literal terragrunt.values.hcl files from a freshly generated checkout
+    #[arg(long, global = true)]
+    generated_values: bool,
+
+    /// Freshly generated checkout of the exact merge base (implies --generated-values)
+    #[arg(long, requires = "compare_stack_values")]
+    generated_base: Option<Utf8PathBuf>,
 
     /// For --format gha: emit only units with changed=true. Honors
     /// --cascade-dependencies for downstream cascading.
@@ -252,12 +260,20 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
         );
     }
 
-    let cache = ParseCache::new();
+    let generated = cli.generated_values || cli.generated_base.is_some();
+    if cli.compare_stack_values && generated && cli.generated_base.is_none() {
+        return Err("--compare-stack-values with --generated-values requires --generated-base".into());
+    }
+    let cache = if generated {
+        ParseCache::with_generated_values(&root, cli.generated_base.clone())?
+    } else {
+        ParseCache::new()
+    };
     let options = terragrunt_dag::resolver::ResolveOptions {
-        strict: cli.strict || for_plans,
+        strict: cli.strict || for_plans || generated,
         ..Default::default()
     };
-    let (expanded, changed_files) = if cli.compare_stack_values {
+    let (expanded, mut changed_files) = if cli.compare_stack_values {
         stack::compare::expand_against(
             &root,
             cli.base_ref.as_deref().ok_or("missing --base-ref")?,
@@ -268,10 +284,14 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
     } else {
         let changed = match (&cli.command, &cli.format, &cli.base_ref) {
             (None, Format::Gha, Some(base_ref)) => {
-                let paths = changes::diff_against(base_ref, root.as_std_path()).unwrap_or_else(|e| {
-                    eprintln!("Warning: git diff failed, treating all units as unchanged: {e}");
-                    HashSet::new()
-                });
+                let paths = match changes::diff_against(base_ref, root.as_std_path()) {
+                    Ok(paths) => paths,
+                    Err(err) if generated => return Err(err.into()),
+                    Err(err) => {
+                        eprintln!("Warning: git diff failed, treating all units as unchanged: {err}");
+                        HashSet::new()
+                    }
+                };
                 cache.set_changed_files(&paths);
                 Some(paths)
             }
@@ -300,6 +320,9 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
         );
         if matches!(cli.format, Format::Gha) && report.source_path_failures > 0 {
             return Err("Cannot build a matrix with incomplete stack declarations".into());
+        }
+        if generated {
+            return Err("Cannot use incomplete generated values or stack declarations".into());
         }
         if cli.strict || for_plans {
             return Err(format!(
@@ -353,10 +376,15 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
     }
 
     if cache.has_unresolved_dependencies() {
-        if cli.strict || for_plans {
-            return Err("Cannot determine dependency order under --strict".into());
+        if options.strict {
+            return Err("Cannot determine dependency order under --strict or with generated values".into());
         }
-        eprintln!("Warning: unresolved dependency paths may leave the graph incomplete");
+        if cli.compare_stack_values {
+            changed_files = None;
+            eprintln!("Warning: unresolved dependency paths, treating all units as changed");
+        } else {
+            eprintln!("Warning: unresolved dependency paths may leave the graph incomplete");
+        }
     }
 
     if !errors.is_empty() {
@@ -364,7 +392,7 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
         for (path, error) in &errors {
             eprintln!("  {}: {}", path, error);
         }
-        if for_plans || cli.strict {
+        if options.strict {
             return Err("Cannot use an incomplete graph under --strict".into());
         }
         if cli.compare_stack_values {
@@ -409,6 +437,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    let strict = cli.strict || cli.generated_values || cli.generated_base.is_some();
     // Cycle detection
     let edges = build_edges_from_projects(&discovered.projects);
     let cycle_result = detect_cycles(&edges);
@@ -416,8 +445,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     if !cycle_result.cycles.is_empty() {
         report_cycles(&cycle_result, &mut io::stderr())?;
 
-        if cli.strict {
-            return Err("Dependency cycles detected (use without --strict to generate output anyway)".into());
+        if strict {
+            return Err("Dependency cycles detected".into());
         }
     }
 
@@ -450,10 +479,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        if cli.strict && linkage.is_fully_collapsed() {
-            return Err(
-                "No dependency edge links two emitted units (use without --strict to generate output anyway)".into()
-            );
+        if strict && (cli.filter.is_none() || linkage.is_fully_collapsed()) {
+            return Err("Dependency targets missing from the emitted graph".into());
         }
     }
 

@@ -42,6 +42,7 @@ pub enum ProjectResult {
 pub(crate) struct CachedConfig {
     pub deps: Vec<ExtractedDep>,
     local_paths: Vec<crate::local_paths::Reference>,
+    locals: hcl::Body,
     pub has_terraform_block: bool,
 }
 
@@ -64,6 +65,7 @@ pub struct StackBinding {
 /// Thread-safe for parallel processing with rayon.
 /// Caches parsed configs to avoid re-parsing the same file.
 pub struct ParseCache {
+    pub(crate) generated: Option<crate::stack::generated::Generated>,
     unresolved_dependencies: AtomicBool,
     pub(crate) paths: crate::local_paths::PathCache,
     /// Map from canonicalized file path to parsed config
@@ -80,12 +82,27 @@ impl ParseCache {
     /// Create a new empty parse cache
     pub fn new() -> Self {
         Self {
+            generated: None,
             unresolved_dependencies: AtomicBool::new(false),
             cache: RwLock::new(HashMap::new()),
             paths: Default::default(),
             stack_bindings: RwLock::new(HashMap::new()),
             stack_parses: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Bind generated values to the scan checkout and optional merge-base checkout.
+    /// Fails if the scan directory is outside a repository.
+    pub fn with_generated_values(root: &Utf8Path, base: Option<Utf8PathBuf>) -> std::io::Result<Self> {
+        let root = crate::resolver::find_repo_root(root)
+            .ok_or_else(|| std::io::Error::other("generated values require a repository root"))?;
+        Ok(Self {
+            generated: Some(crate::stack::generated::Generated {
+                root,
+                base,
+            }),
+            ..Self::new()
+        })
     }
 
     /// Whether a direct dependency expression failed to resolve during this scan.
@@ -112,9 +129,10 @@ impl ParseCache {
         }
 
         // Parse and cache
-        let (parsed, local_paths) = crate::parser::parse_with_references(path)?;
+        let (parsed, local_paths, locals) = crate::parser::parse_with_references(path)?;
         let cached = CachedConfig {
             local_paths,
+            locals,
             deps: parsed.deps,
             has_terraform_block: parsed.has_terraform_block,
         };
@@ -378,6 +396,13 @@ fn load_config_recursive(config_path: &Utf8Path, ctx: &mut LoadContext) -> Resul
     use crate::parser::DependencyKind;
     use crate::resolver::ResolveContext;
 
+    if let Some(generated) = &ctx.cache.generated {
+        generated.check(config_path)?;
+        if config_path.exists() && !config_path.is_file() {
+            return Err(std::io::Error::other("expected a regular configuration file").into());
+        }
+    }
+
     // Normalize path for consistent visited tracking
     let normalized = config_path.canonicalize_utf8().unwrap_or_else(|_| config_path.to_path_buf());
 
@@ -412,6 +437,14 @@ fn load_config_recursive(config_path: &Utf8Path, ctx: &mut LoadContext) -> Resul
         resolve_ctx = resolve_ctx.with_values(bound.clone());
     }
 
+    resolve_ctx.generated = ctx.cache.generated.is_some();
+    resolve_ctx.options.strict = true;
+    if config.locals.blocks().next().is_some() {
+        let empty = hcl::Value::Object(hcl::Map::new());
+        resolve_ctx.locals =
+            crate::hcl_eval::evaluate_locals(&config.locals, ctx.values.unwrap_or(&empty), &resolve_ctx).ok();
+    }
+
     // Dependency targets are the one thing that must resolve from where the
     // unit materializes rather than from where its config is read. Includes and
     // file reads stay anchored to the module tree, the only place those files
@@ -424,6 +457,9 @@ fn load_config_recursive(config_path: &Utf8Path, ctx: &mut LoadContext) -> Resul
             if let Some(bound) = ctx.values {
                 dep_ctx = dep_ctx.with_values(bound.clone());
             }
+            dep_ctx.generated = resolve_ctx.generated;
+            dep_ctx.options = resolve_ctx.options;
+            dep_ctx.locals = resolve_ctx.locals.clone();
             (dep_dir, Some(dep_ctx))
         }
         None => (config_dir.clone(), None),
@@ -475,6 +511,9 @@ fn load_config_recursive(config_path: &Utf8Path, ctx: &mut LoadContext) -> Resul
                         continue;
                     }
 
+                    if let Some(generated) = &ctx.cache.generated {
+                        generated.check(&resolved)?;
+                    }
                     ctx.project_dependencies.push(resolved.to_string());
 
                     // Add the dependency's files to watch files so changes trigger this project
@@ -487,6 +526,9 @@ fn load_config_recursive(config_path: &Utf8Path, ctx: &mut LoadContext) -> Resul
             }
             DependencyKind::TerraformSource => {
                 if let Some(resolved) = resolve_ctx.resolve(&dep.path) {
+                    if let Some(generated) = &ctx.cache.generated {
+                        generated.check(&resolved)?;
+                    }
                     if let Some(root) = resolve_ctx.repo_root() {
                         ctx.cache.paths.module_watches(&resolved, root, &config.local_paths, ctx.watch_files);
                     }

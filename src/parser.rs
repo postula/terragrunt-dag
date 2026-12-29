@@ -97,12 +97,12 @@ pub struct TerragruntConfig {
 
 /// Parse a terragrunt.hcl file
 pub fn parse_terragrunt_file(path: &camino::Utf8Path) -> Result<TerragruntConfig, ParseError> {
-    parse_with_references(path).map(|(config, _)| config)
+    parse_with_references(path).map(|(config, _, _)| config)
 }
 
 pub(crate) fn parse_with_references(
     path: &camino::Utf8Path,
-) -> Result<(TerragruntConfig, Vec<crate::local_paths::Reference>), ParseError> {
+) -> Result<(TerragruntConfig, Vec<crate::local_paths::Reference>, hcl::Body), ParseError> {
     let content = std::fs::read_to_string(path)?;
     let body: hcl::Body = crate::parser_compat::parse(&content)?.into();
 
@@ -142,7 +142,12 @@ pub(crate) fn parse_with_references(
         }
     }
 
-    Ok((config, crate::local_paths::collect(&body)))
+    let locals = if config.deps.iter().any(|d| d.kind == DependencyKind::Project) {
+        body.blocks().filter(|b| b.identifier() == "locals").cloned().map(hcl::Structure::Block).collect()
+    } else {
+        hcl::Body::default()
+    };
+    Ok((config, crate::local_paths::collect(&body), locals))
 }
 
 /// Extract a dependency block into ExtractedDep

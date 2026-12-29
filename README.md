@@ -43,6 +43,9 @@ Options:
       --cascade-dependencies <BOOL>  Include transitive dependencies (default: true)
       --base-ref <REF>               Git ref to diff against for `gha` change detection (e.g., origin/main)
       --compare-stack-values         Compare evaluated stack inputs for `gha` with --base-ref
+      --generated-values             Read fresh terragrunt.values.hcl files in the current checkout
+      --generated-base <CHECKOUT>    Compare against a separately generated merge-base checkout
+      --strict                       Reject cycles, evaluation failures and incomplete dependency graphs
       --gha-filter-unchanged         Drop unchanged units from the `gha` matrix (honors --cascade-dependencies)
       --max-layers <N>               For `gha`: fail non-zero if the DAG needs more than N layer buckets
       --max-units-per-layer <N>      For `gha`: split layers holding more than N matrix cells (default: 256, 0 disables)
@@ -189,6 +192,53 @@ The flag uses the built-in HCL evaluator. A missing merge base, tracked edits,
 an unreadable base stack or an evaluation failure warns and selects all units.
 If the CLI cannot enumerate HEAD, it exits with an error. `--strict` continues
 to reject evaluation failures at HEAD. Omit the flag to avoid the extra checkout.
+
+### Using generated stack values
+
+When stack inputs depend on `run_cmd` or file reads, the static evaluator can
+lack values. Ordinary scans retain independent object fields where possible.
+For example, a literal dependency can still resolve when a sibling field
+needs a runtime lookup. Strict scans and saved plans reject unresolved
+dependency paths. A matrix scan stops if it cannot enumerate a stack.
+
+If CI already [generates the stack](https://docs.terragrunt.com/reference/cli/commands/stack/generate/),
+use its resolved values. See the [nested example](examples/generated-values/README.md)
+for a replay with two temporary checkouts.
+
+```sh
+# Graph and dependency order from the current generated tree
+terragrunt-dag ./live --format gha --generated-values
+
+# Compare with a separately generated checkout of the exact Git merge base
+terragrunt-dag ./live --format gha --base-ref origin/main \
+  --compare-stack-values --generated-base "$BASE_CHECKOUT" --gha-filter-unchanged
+```
+
+`--generated-base` implies `--generated-values` for HEAD. Supply the Git
+checkout root, including its Git metadata, even when scanning a subdirectory.
+The CLI checks the base commit and tracked edits in both trees. It compares
+each leaf's complete generated values and module source, normalizing absolute
+paths rooted in the other checkout. Explicit watches and cascading still apply.
+An uncertain base selects every unit. Missing or invalid required HEAD values
+stop the scan. Comparison never mixes generated and statically evaluated values.
+
+**Caller responsibilities**
+
+- Prepare fresh, isolated checkouts with trusted Git metadata and configuration.
+  Generate both trees from their respective revisions with consistent tooling.
+  Keep them read-only during the scan. Git cannot attest to the freshness of
+  ignored generated files. Discard stale output before generation.
+- Use this mode for local stack sources under the repository root with the
+  standard `.terragrunt-stack` layout. Keep generated files private. For
+  saved plans use the same mode and protect the checkout and generated
+  configuration through review and application.
+- Treat generation as code execution. Run it only in an appropriate trusted
+  or isolated job. The scanner never invokes Terragrunt or `run_cmd` to
+  resolve inputs. Generated values accept literal data only. Configuration
+  can interpolate `"../${values.name}"`, while escaped `$${...}` in a value
+  stays literal. Generated mode disables `get_env` during HCL evaluation.
+- Treat matrix fields as data in downstream CI. Pass them through quoted
+  environment variables instead of embedding expressions in shell scripts.
 
 ### Keeping a wide layer under the matrix cap
 

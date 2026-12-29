@@ -30,6 +30,7 @@ struct AmbientState {
     parent_dir: Option<String>,
     strict: bool,
     comparing: bool,
+    generated: bool,
     eval_report: Option<Rc<RefCell<EvalReport>>>,
     file_io_seen: Option<FileIoSeen>,
     stack_file: Option<Utf8PathBuf>,
@@ -58,6 +59,7 @@ fn snapshot_from(resolve_ctx: &ResolveContext) -> AmbientState {
         parent_dir: resolve_ctx.parent_dir.as_ref().map(|p| p.to_string()),
         strict: resolve_ctx.options.strict,
         comparing: resolve_ctx.comparing,
+        generated: resolve_ctx.generated,
         eval_report: resolve_ctx.eval_report.clone(),
         file_io_seen: resolve_ctx.file_io_seen.clone(),
         stack_file: resolve_ctx.stack_file.clone(),
@@ -576,6 +578,9 @@ fn lookup_func(args: hcl::eval::FuncArgs) -> Result<Value, String> {
 }
 
 fn get_env_func(args: hcl::eval::FuncArgs) -> Result<Value, String> {
+    if AMBIENT.with(|cell| cell.borrow().generated) {
+        return Err("get_env is unavailable when reading generated values".into());
+    }
     let mut iter = args.into_values().into_iter();
     let name = match iter.next() {
         Some(Value::String(s)) => s,
@@ -902,36 +907,39 @@ fn rewrite_try(
 // A merge must discard earlier keys if an unknown later map could override them.
 pub(crate) fn partial_object(expr: &hcl::Expression, ctx: &Context<'_>, resolve: &ResolveContext) -> Option<Value> {
     use hcl::Expression as E;
-    let field =
-        |expr: &E| evaluate_expression_with_ctx(expr, ctx, resolve).ok().or_else(|| partial_object(expr, ctx, resolve));
     let mut out = hcl::Map::new();
-    match expr {
+    let args = match expr {
         E::Parenthesis(inner) => return partial_object(inner, ctx, resolve),
-        E::Object(items) => {
-            for (key, expr) in items {
-                let key = match key {
-                    hcl::expr::ObjectKey::Identifier(id) => id.to_string(),
-                    hcl::expr::ObjectKey::Expression(E::String(key)) => key.clone(),
-                    _ => return None,
-                };
-                if let Some(value) = field(expr) {
-                    out.insert(key, value);
-                }
-            }
-        }
-        E::FuncCall(call) if call.name.namespace.is_empty() && call.name.name.as_str() == "merge" => {
-            for arg in &call.args {
-                if let Ok(Value::Object(map)) = evaluate_expression_with_ctx(arg, ctx, resolve) {
-                    out.extend(map);
-                } else {
-                    out.clear();
-                    if let Some(Value::Object(map)) = partial_object(arg, ctx, resolve) {
-                        out.extend(map);
-                    }
-                }
-            }
-        }
+        E::Object(_) => std::slice::from_ref(expr),
+        E::FuncCall(call) if call.name.namespace.is_empty() && call.name.name.as_str() == "merge" => &call.args,
         _ => return None,
+    };
+    for arg in args {
+        let E::Object(items) = arg else {
+            if let Ok(Value::Object(map)) = evaluate_expression_with_ctx(arg, ctx, resolve) {
+                out.extend(map);
+            } else {
+                out.clear();
+                if let Some(Value::Object(map)) = partial_object(arg, ctx, resolve) {
+                    out.extend(map);
+                }
+            }
+            continue;
+        };
+        for (key, expr) in items {
+            let key = match key {
+                hcl::expr::ObjectKey::Identifier(id) => id.to_string(),
+                hcl::expr::ObjectKey::Expression(E::String(key)) => key.clone(),
+                _ => return None,
+            };
+            if let Some(value) =
+                evaluate_expression_with_ctx(expr, ctx, resolve).ok().or_else(|| partial_object(expr, ctx, resolve))
+            {
+                out.insert(key, value);
+            } else {
+                out.shift_remove(&key);
+            }
+        }
     }
     Some(Value::Object(out))
 }
