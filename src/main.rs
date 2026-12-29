@@ -1,5 +1,7 @@
 //! terragrunt-dag CLI - Generate dependency graph for terragrunt projects
 
+mod plans;
+
 use camino::{Utf8Path, Utf8PathBuf};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io;
@@ -115,6 +117,25 @@ struct Cli {
 enum Commands {
     /// Analyze dependency cycles in detail
     Cycles,
+    /// Seal saved plan files into a manifest and print its review digest
+    SealPlans {
+        #[command(flatten)]
+        inputs: plans::Inputs,
+        /// Validity period starting at sealing, in seconds
+        #[arg(long)]
+        ttl_seconds: std::num::NonZeroU64,
+    },
+    /// Verify and consume an approved bundle once in dependency order
+    ApplyPlans {
+        #[command(flatten)]
+        inputs: plans::Inputs,
+        /// SHA-256 of the manifest from the trusted review
+        #[arg(long)]
+        digest: String,
+        /// Existing private, durable directory shared by all consumers
+        #[arg(long)]
+        claims: Utf8PathBuf,
+    },
 }
 
 #[derive(Clone, ValueEnum)]
@@ -140,23 +161,20 @@ impl From<Format> for OutputFormat {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-
-    // Handle subcommands first
-    if let Some(ref command) = cli.command {
-        return match command {
-            Commands::Cycles => {
-                if let Err(e) = run_cycles_command(&cli) {
-                    eprintln!("Error: {}", e);
-                    ExitCode::FAILURE
-                } else {
-                    ExitCode::SUCCESS
-                }
-            }
-        };
-    }
-
-    // Normal run
-    if let Err(e) = run(cli) {
+    let result = match &cli.command {
+        None => run(cli),
+        Some(Commands::Cycles) => run_cycles_command(&cli),
+        Some(Commands::SealPlans {
+            inputs,
+            ttl_seconds,
+        }) => discover_and_process(&cli).and_then(|graph| inputs.seal(graph, ttl_seconds.get())),
+        Some(Commands::ApplyPlans {
+            inputs,
+            digest,
+            claims,
+        }) => discover_and_process(&cli).and_then(|graph| inputs.apply(graph, digest, claims)),
+    };
+    if let Err(e) = result {
         eprintln!("Error: {}", e);
         ExitCode::FAILURE
     } else {
@@ -193,6 +211,10 @@ fn report_projects(discovered: &DiscoveredProjects) {
 }
 
 fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::error::Error>> {
+    let for_plans = matches!(cli.command, Some(Commands::SealPlans { .. } | Commands::ApplyPlans { .. }));
+    if for_plans && (cli.base_ref.is_some() || cli.gha_filter_unchanged) {
+        return Err("Saved plans select units with the scan root and --filter, not GHA change detection".into());
+    }
     let root = cli.root.clone().ok_or("Root directory is required")?;
 
     if !root.exists() {
@@ -221,7 +243,7 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
         &discovered.stack_files,
         &cache,
         terragrunt_dag::resolver::ResolveOptions {
-            strict: cli.strict,
+            strict: cli.strict || for_plans,
             ..Default::default()
         },
     );
@@ -243,7 +265,7 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
             report.missing_child_stack,
             report.recursion_depth_exceeded,
         );
-        if cli.strict {
+        if cli.strict || for_plans {
             return Err(format!(
                 "{} soft eval failure(s) under --strict (use without --strict to continue)",
                 report.total()
@@ -298,6 +320,9 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
         eprintln!("Warning: {} projects failed to process:", errors.len());
         for (path, error) in &errors {
             eprintln!("  {}: {}", path, error);
+        }
+        if for_plans {
+            return Err("Cannot promote plans with an incomplete graph".into());
         }
     }
 
