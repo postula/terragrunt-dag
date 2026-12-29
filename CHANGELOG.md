@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0]
+
+### Added
+
+- `seal-plans` creates a manifest and review digest for saved Terragrunt plans.
+  It records the source revision, tree, deployment target, expiry, unit
+  dependencies and SHA-256 checksums.
+- `apply-plans` verifies the entire bundle before claiming it once and running
+  the reviewed plans in dependency order. Failures block dependent units.
+  The claim journal records outcomes for recovery. Consumers must share an
+  atomic claim store and obtain the approved digest from a trusted source.
+- `report` renders sanitized plan results or an apply journal as a JSON
+  summary and ordered Markdown pages. It groups changes by environment,
+  lists failures and destructive changes first, and collapses unchanged units.
+
+### Changed
+
+- Refreshed compatible Rust dependencies while retaining Rust 1.91.1 support.
+- The new subcommand names are reserved. To scan a directory named `report`,
+  `seal-plans` or `apply-plans`, prefix its name with `./`.
+
+[0.9.0]: https://github.com/postula/terragrunt-dag/releases/tag/v0.9.0
+
 ## [0.8.0] - 2026-08-24
 
 ### Added
