@@ -67,6 +67,7 @@ pub struct ResolveContext {
     repo_root: OnceCell<Option<Utf8PathBuf>>,
     pub(crate) comparing: bool,
     pub(crate) generated: bool,
+    pub(crate) unit: Option<Rc<crate::hcl_eval::UnitInputs>>,
 }
 
 impl ResolveContext {
@@ -85,6 +86,7 @@ impl ResolveContext {
             repo_root: OnceCell::new(),
             comparing: false,
             generated: false,
+            unit: None,
         }
     }
 
@@ -104,6 +106,7 @@ impl ResolveContext {
             repo_root: OnceCell::new(),
             comparing: false,
             generated: false,
+            unit: None,
         }
     }
 
@@ -211,19 +214,24 @@ impl ResolveContext {
                 args,
             } => {
                 // Resolve all arguments first
-                let resolved_args: Option<Vec<String>> =
-                    args.iter().map(|arg| self.resolve(arg).map(|p| p.to_string())).collect();
+                let resolved_args: Option<Vec<String>> = args
+                    .iter()
+                    .map(|arg| match arg {
+                        PathExpr::Literal(s) => Some(s.clone()),
+                        PathExpr::HclExpr(e) => self.evaluate_hcl_to_string(e),
+                        PathExpr::ValuesRef(keys) => lookup_values_string(self.values.as_ref()?, keys),
+                        _ => self.resolve(arg).map(|p| p.to_string()),
+                    })
+                    .collect();
 
                 match resolved_args {
                     Some(args) => {
-                        // Replace %s placeholders with resolved arguments
-                        let mut result = fmt.clone();
-                        for arg in args {
-                            // Replace first occurrence of %s with the argument
-                            if let Some(pos) = result.find("%s") {
-                                result.replace_range(pos..pos + 2, &arg);
-                            }
-                        }
+                        // Only the original format string supplies placeholders.
+                        let Some(result) =
+                            crate::hcl_eval::format_string(fmt, args.into_iter().map(hcl::Value::String)).ok()
+                        else {
+                            return vec![];
+                        };
                         // If result is a relative path, join with config_dir
                         // If it's already absolute (starts with /), normalize directly
                         let path = if result.starts_with('/') {
@@ -317,16 +325,20 @@ impl ResolveContext {
         }
     }
 
+    fn evaluate(&self, expr: &hcl::Expression) -> Option<hcl::Value> {
+        let empty = hcl::Value::Object(hcl::Map::new());
+        let ctx = crate::hcl_eval::build_context(
+            self.values.as_ref().unwrap_or(&empty),
+            self.locals.as_ref().unwrap_or(&empty),
+            self,
+        );
+        crate::hcl_eval::evaluate_expression_with_ctx(expr, &ctx, self).ok()
+    }
+
     pub(crate) fn dependency_paths(&self, path: &PathExpr) -> Option<Vec<Utf8PathBuf>> {
         // An empty computed list is a valid result, distinct from an evaluation failure.
         if let PathExpr::HclExpr(expr) = path {
-            let empty = hcl::Value::Object(hcl::Map::new());
-            let ctx = crate::hcl_eval::build_context(
-                self.values.as_ref().unwrap_or(&empty),
-                self.locals.as_ref().unwrap_or(&empty),
-                self,
-            );
-            let value = crate::hcl_eval::evaluate_expression_with_ctx(expr, &ctx, self).ok()?;
+            let value = self.evaluate(expr)?;
             if let hcl::Value::Array(items) = value {
                 return items.iter().map(|item| Some(normalize_path(&self.config_dir.join(item.as_str()?)))).collect();
             }

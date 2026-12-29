@@ -42,7 +42,7 @@ pub enum ProjectResult {
 pub(crate) struct CachedConfig {
     pub deps: Vec<ExtractedDep>,
     local_paths: Vec<crate::local_paths::Reference>,
-    locals: hcl::Body,
+    bindings: std::sync::Arc<hcl::Body>,
     pub has_terraform_block: bool,
 }
 
@@ -129,10 +129,10 @@ impl ParseCache {
         }
 
         // Parse and cache
-        let (parsed, local_paths, locals) = crate::parser::parse_with_references(path)?;
+        let (parsed, local_paths, bindings) = crate::parser::parse_with_references(path)?;
         let cached = CachedConfig {
             local_paths,
-            locals,
+            bindings: bindings.into(),
             deps: parsed.deps,
             has_terraform_block: parsed.has_terraform_block,
         };
@@ -382,6 +382,47 @@ struct LoadContext<'a> {
     anchor: Option<&'a UnitAnchor>,
 }
 
+fn unit_inputs(
+    ctx: &crate::resolver::ResolveContext,
+    deps: &[ExtractedDep],
+    cache: &ParseCache,
+) -> crate::hcl_eval::UnitInputs {
+    let mut configs = HashMap::new();
+    if let Some(root) = ctx.repo_root() {
+        let checkout = crate::stack::generated::Generated {
+            root: root.clone(),
+            base: None,
+        };
+        for dep in deps.iter().filter(|d| d.kind == crate::parser::DependencyKind::ReadConfig) {
+            let Some(path) = ctx.resolve(&dep.path) else {
+                continue;
+            };
+            if path.extension() != Some("hcl") || checkout.check(&path).is_err() || !path.is_file() {
+                continue;
+            }
+            let Ok(config) = cache.get_or_parse_config(&path) else {
+                continue;
+            };
+            // Only reuse literal locals. Never run commands or evaluate the referenced config.
+            let locals = config
+                .bindings
+                .blocks()
+                .filter(|b| b.identifier() == "locals")
+                .flat_map(|b| b.body().attributes())
+                .filter_map(|a| Some((a.key().to_owned(), crate::stack::generated::literal(a.expr())?)))
+                .collect();
+            configs.insert(
+                path,
+                hcl::Value::Object([("locals".to_owned(), hcl::Value::Object(locals))].into_iter().collect()),
+            );
+        }
+    }
+    crate::hcl_eval::UnitInputs {
+        dir: ctx.project_dir.clone(),
+        configs,
+    }
+}
+
 /// Recursively load a config file and collect its dependencies.
 ///
 /// This function resolves dependencies immediately using the correct context:
@@ -439,17 +480,11 @@ fn load_config_recursive(config_path: &Utf8Path, ctx: &mut LoadContext) -> Resul
 
     resolve_ctx.generated = ctx.cache.generated.is_some();
     resolve_ctx.options.strict = true;
-    if config.locals.blocks().next().is_some() {
-        let empty = hcl::Value::Object(hcl::Map::new());
-        resolve_ctx.locals =
-            crate::hcl_eval::evaluate_locals(&config.locals, ctx.values.unwrap_or(&empty), &resolve_ctx).ok();
-    }
-
     // Dependency targets are the one thing that must resolve from where the
     // unit materializes rather than from where its config is read. Includes and
     // file reads stay anchored to the module tree, the only place those files
     // exist before `terragrunt stack generate` runs.
-    let (dep_dir, dep_resolve_ctx) = match ctx.anchor {
+    let (dep_dir, mut dep_resolve_ctx) = match ctx.anchor {
         Some(anchor) => {
             let dep_dir = anchor.remap(&config_dir);
             let mut dep_ctx =
@@ -459,16 +494,27 @@ fn load_config_recursive(config_path: &Utf8Path, ctx: &mut LoadContext) -> Resul
             }
             dep_ctx.generated = resolve_ctx.generated;
             dep_ctx.options = resolve_ctx.options;
-            dep_ctx.locals = resolve_ctx.locals.clone();
             (dep_dir, Some(dep_ctx))
         }
         None => (config_dir.clone(), None),
     };
+    if deps.iter().any(|d| d.kind == DependencyKind::Project) {
+        let dep_resolve_ctx = dep_resolve_ctx.as_mut().unwrap_or(&mut resolve_ctx);
+        dep_resolve_ctx.unit = Some(std::rc::Rc::new(unit_inputs(dep_resolve_ctx, &deps, ctx.cache)));
+        if config.bindings.blocks().any(|b| b.identifier() == "locals") {
+            let empty = hcl::Value::Object(hcl::Map::new());
+            dep_resolve_ctx.locals =
+                crate::hcl_eval::evaluate_locals(&config.bindings, ctx.values.unwrap_or(&empty), dep_resolve_ctx).ok();
+        }
+    }
+    if let Some(dep_ctx) = &dep_resolve_ctx {
+        resolve_ctx.locals = dep_ctx.locals.clone();
+    }
     let dep_resolve_ctx = dep_resolve_ctx.as_ref().unwrap_or(&resolve_ctx);
 
     ctx.cache.paths.config_watches(&config.local_paths, &resolve_ctx, ctx.watch_files);
 
-    // Process each dependency
+    let disabled = crate::hcl_eval::disabled_dependencies(&config.bindings, dep_resolve_ctx);
     for dep in deps {
         match dep.kind {
             DependencyKind::Include | DependencyKind::ReadConfig => {
@@ -483,13 +529,13 @@ fn load_config_recursive(config_path: &Utf8Path, ctx: &mut LoadContext) -> Resul
                 }
             }
             DependencyKind::Project => {
-                // Resolve NOW with correct context
-                // Use resolve_all to handle conditional expressions (both branches)
-                // Store absolute path as string - output module will convert to name
+                if dep.enabled == Some(false) || dep.name.as_deref().is_some_and(|name| disabled.contains(name)) {
+                    continue;
+                }
                 let Some(paths) = dep_resolve_ctx.dependency_paths(&dep.path) else {
                     // Transitive scans do not carry the target's stack bindings.
                     // Its own scan will check the expression with those values.
-                    if !ctx.transitive && dep.enabled != Some(false) {
+                    if !ctx.transitive {
                         ctx.cache.unresolved_dependencies.store(true, Ordering::Relaxed);
                     }
                     continue;

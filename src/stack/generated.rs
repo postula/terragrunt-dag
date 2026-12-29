@@ -13,7 +13,9 @@ pub(crate) struct Generated {
 
 impl Generated {
     pub fn check(&self, path: &Utf8Path) -> io::Result<()> {
-        let relative = path.strip_prefix(&self.root).map_err(|_| Error::other("path outside checkout"))?;
+        let relative = path
+            .strip_prefix(&self.root)
+            .map_err(|_| Error::other("path outside checkout, regenerate values in place"))?;
         let mut current = self.root.clone();
         for part in relative.components() {
             if !matches!(part, Utf8Component::Normal(_)) || part.as_str().eq_ignore_ascii_case(".git") {
@@ -62,7 +64,7 @@ fn parse(text: &str) -> Option<Value> {
 }
 
 // No evaluation context, function dispatch, string substitution or reparsing.
-fn literal(expr: &Expression) -> Option<Value> {
+pub(crate) fn literal(expr: &Expression) -> Option<Value> {
     match expr {
         Expression::Null | Expression::Number(_) | Expression::Bool(_) | Expression::String(_) => {
             Some(expr.clone().into())

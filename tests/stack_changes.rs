@@ -1133,3 +1133,130 @@ fn broad_watches_match_git_files_but_never_stack_input_changes() {
     repo.commit();
     repo.check(&args, &["app", "other"]);
 }
+
+#[test]
+fn disabled_dependencies_do_not_create_edges_cycles_or_cascades() {
+    let repo = Repo::new(ROOT);
+    for guard in ["false", "local.on", r#"local.on && local.target != """#, "values.region == \"east\""] {
+        repo.write(
+            "modules/app/terragrunt.hcl",
+            &format!(
+                r#"
+locals {{
+  on = false
+  target = lookup({{ key = "store" }}, "key", "")
+}}
+dependency "store" {{
+  enabled = {guard}
+  config_path = "../${{local.target}}"
+}}
+dependency "unused" {{
+  enabled = {guard}
+  config_path = missing.path
+}}
+"#
+            ),
+        );
+        repo.commit();
+        repo.git(&["branch", "-f", "base"]);
+        repo.write("modules/store/main.tf", &format!("# {guard}"));
+        repo.commit();
+        repo.check(&["--strict"], &["store"]);
+    }
+}
+
+#[test]
+fn unknown_dependency_guards_retain_edges() {
+    let repo = Repo::new(ROOT);
+    for guard in ["true", "local.unknown", r#"fileexists("flag")"#, "try(unknown(), false)", "local.runtime"] {
+        repo.write(
+            "modules/app/terragrunt.hcl",
+            &format!(
+                r#"
+locals {{
+  runtime = try(run_cmd("false"), false)
+}}
+dependency "store" {{
+  enabled = {guard}
+  config_path = "../store"
+}}
+"#
+            ),
+        );
+        repo.commit();
+        repo.git(&["branch", "-f", "base"]);
+        repo.write("modules/store/main.tf", &format!("# {guard}"));
+        repo.commit();
+        repo.check(&["--strict"], &["app", "store"]);
+    }
+}
+
+#[test]
+fn parent_literals_and_enabled_conditions_use_the_consuming_unit_directory() {
+    let repo = Repo::new(ROOT);
+    repo.write(
+        "live/settings.hcl",
+        r#"locals {
+  db = "store"
+  role = "primary"
+  dynamic = run_cmd("touch", "unexpected")
+}"#,
+    );
+    repo.write(
+        "modules/app/terragrunt.hcl",
+        r#"locals {
+  target = read_terragrunt_config(find_in_parent_folders("settings.hcl")).locals.db
+  base = dirname(find_in_parent_folders("settings.hcl"))
+}
+dependency "db" {
+  config_path = format("%s/.terragrunt-stack/group/.terragrunt-stack/%s", local.base, local.target)
+}"#,
+    );
+    repo.write(
+        "modules/store/terragrunt.hcl",
+        r#"locals {
+  settings = read_terragrunt_config(find_in_parent_folders("settings.hcl"))
+  present = fileexists("optional")
+}
+dependency "app" {
+  enabled = local.present && local.settings.locals.role != "primary"
+  config_path = "../app"
+}"#,
+    );
+    repo.commit();
+    repo.git(&["branch", "-f", "base"]);
+    repo.write("modules/store/main.tf", "# changed");
+    repo.commit();
+    repo.check(&[COMPARE, "--strict"], &["app", "store"]);
+    assert!(!repo.0.path().join("unexpected").exists());
+    repo.write("live/settings.hcl", r#"locals { db = run_cmd("touch", "unexpected") }"#);
+    assert!(!repo.run(&["--strict"]).status.success());
+    assert!(!repo.0.path().join("unexpected").exists());
+}
+
+#[test]
+fn included_paths_use_unit_context_and_format_arguments_are_inert() {
+    let repo = Repo::empty();
+    repo.write(
+        "live/service/terragrunt.hcl",
+        r#"terraform {}
+include "common" {
+  path = find_in_parent_folders("common.hcl")
+}"#,
+    );
+    repo.write("live/%s/service/terragrunt.hcl", "terraform {}");
+    repo.write(
+        "live/common.hcl",
+        r#"locals {
+  unit = basename(path_relative_to_include())
+}
+dependency "data" {
+  config_path = format("%s/live/%s/%s", get_repo_root(), "%s", local.unit)
+}"#,
+    );
+    repo.commit();
+    repo.git(&["branch", "base"]);
+    repo.write("live/%s/service/terragrunt.hcl", "terraform {}\n# changed");
+    repo.commit();
+    repo.check(&["--strict"], &["service", "service"]);
+}
