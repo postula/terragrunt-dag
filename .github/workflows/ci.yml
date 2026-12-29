@@ -38,6 +38,17 @@ jobs:
         run: cargo test --locked --all-features
       - name: Build release binary
         run: cargo build --locked --release
+  msrv:
+    name: Test minimum supported Rust
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Test with the version declared in Cargo.toml
+        run: |
+          msrv="$(cargo +stable metadata --no-deps --format-version 1 | jq -er '.packages[0].rust_version')"
+          rustup toolchain install "$msrv" --profile minimal
+          cargo +"$msrv" test --locked --all-features
   cargo-deny:
     name: cargo-deny
     runs-on: ubuntu-latest
