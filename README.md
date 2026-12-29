@@ -212,6 +212,54 @@ under unit directories or caches as sensitive. Secure them before runner cleanup
 Reconcile state and actual resources, then generate and review fresh plans.
 Never delete a claim to retry or reseal stale plans.
 
+## Render CI reports
+
+`terragrunt-dag report` reads sanitized JSON on stdin. Use the same input for
+ordinary and saved plans. Supply the expected unit count from discovery so
+missing results stay visible.
+
+```bash
+terragrunt-dag report --expected 2 <<'JSON'
+{
+  "units": [
+    {"unit":"test/api","environment":"test","status":"changed","create":1,"destroy":1,"text":"Replace the API instance"},
+    {"unit":"test/db","environment":"test","status":"unchanged"}
+  ],
+  "instructions":"Request a fresh review if this saved plan expires."
+}
+JSON
+```
+
+Use one row per unit with status `changed`, `unchanged` or `failed`. For changes,
+`create`, `update` and `destroy` default to zero. All zeros means outputs only.
+Count replacements as both create and destroy. Omit `environment` to use the
+nearest `env.hcl` under the optional root argument, falling back to `Other`.
+Only pass allowlisted public text. Fencing protects Markdown formatting and
+doesn't redact secrets. Keep state, raw plans and private logs out of the input.
+Optional plain-text `instructions` appear only in the summary of a complete,
+failure-free plan with changes.
+
+Feed the saved-plan journal directly to the same renderer after execution.
+Use the reviewed manifest's unit count for `EXPECTED`.
+
+```bash
+terragrunt-dag report live --journal --expected "$EXPECTED" < "$CLAIMS/$APPROVED_DIGEST.jsonl"
+```
+
+A final `running` event counts as interrupted with unknown outcome. The command
+returns JSON with `summary` for the job summary, `pages` in publication order
+and `ok` for result checks. The summary already starts `pages[0]`. Rendering
+can succeed with `ok: false` for missing, failed or unfinished work. Malformed
+input and labels or instructions too large to fit cause a nonzero exit.
+
+Replace the CI script's aggregation, sorting, Markdown and pagination with
+this output. By default each page leaves 1,024 of 60,000 UTF-8 bytes for the
+publisher. Set `--max-bytes` and `--reserve-bytes` to cover your largest header,
+marker and navigation links. Check the final byte length after adding them.
+CI still owns authorization, status updates, sticky comment IDs and links.
+Publish continuation pages first, remove obsolete pages after a shorter
+replan, then update the root comment only after those operations succeed.
+
 ## Performance
 
 Target: <500ms for 800 projects. Uses rayon for parallel processing and caches parsed configs.

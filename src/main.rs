@@ -1,6 +1,7 @@
 //! terragrunt-dag CLI - Generate dependency graph for terragrunt projects
 
 mod plans;
+mod report;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -117,6 +118,8 @@ struct Cli {
 enum Commands {
     /// Analyze dependency cycles in detail
     Cycles,
+    /// Render sanitized plan JSON or an apply journal from stdin as ordered Markdown pages
+    Report(report::Options),
     /// Seal saved plan files into a manifest and print its review digest
     SealPlans {
         #[command(flatten)]
@@ -164,6 +167,7 @@ fn main() -> ExitCode {
     let result = match &cli.command {
         None => run(cli),
         Some(Commands::Cycles) => run_cycles_command(&cli),
+        Some(Commands::Report(options)) => options.run(cli.root.as_deref()),
         Some(Commands::SealPlans {
             inputs,
             ttl_seconds,
