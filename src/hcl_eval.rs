@@ -115,12 +115,7 @@ fn ambient_parent_dir() -> String {
 /// terragrunt builtins (`get_repo_root`, `get_terragrunt_dir`, etc.) and the
 /// shared eval-report used by the file-IO stubs.
 pub fn build_context<'a>(values: &Value, locals: &Value, _resolve_ctx: &ResolveContext) -> Context<'a> {
-    let mut ctx = Context::new();
-    ctx.declare_var("values", values.clone());
-    ctx.declare_var("local", locals.clone());
-    register_helpers(&mut ctx);
-    register_terragrunt_stubs(&mut ctx);
-    ctx
+    build_context_unbound(values, locals)
 }
 
 /// Build a context that does not consult any resolver state.
@@ -994,8 +989,9 @@ pub(crate) fn partial_object(expr: &hcl::Expression, ctx: &Context<'_>, resolve:
 /// resolve are silently dropped — callers depending on them surface
 /// downstream errors.
 pub fn evaluate_locals(body: &hcl::Body, values: &Value, resolve_ctx: &ResolveContext) -> Result<Value, String> {
+    let mut ctx = build_context(values, &Value::Null, resolve_ctx);
     resolve_locals(body, resolve_ctx, |expr, locals, recover| {
-        let ctx = build_context(values, locals, resolve_ctx);
+        ctx.declare_var("local", locals);
         evaluate_expression_with_ctx(expr, &ctx, resolve_ctx).ok().or_else(|| {
             if recover {
                 partial_object(expr, &ctx, resolve_ctx)
@@ -1009,7 +1005,7 @@ pub fn evaluate_locals(body: &hcl::Body, values: &Value, resolve_ctx: &ResolveCo
 fn resolve_locals(
     body: &hcl::Body,
     resolve_ctx: &ResolveContext,
-    mut evaluate: impl FnMut(&hcl::Expression, &Value, bool) -> Option<Value>,
+    mut evaluate: impl FnMut(&hcl::Expression, Value, bool) -> Option<Value>,
 ) -> Result<Value, String> {
     let mut pending: Vec<(String, &hcl::Expression)> = Vec::new();
     for block in body.blocks() {
@@ -1026,7 +1022,7 @@ fn resolve_locals(
     while !pending.is_empty() {
         let before = pending.len();
         pending.retain(|(key, expr)| {
-            let value = evaluate(expr, &Value::Object(locals_obj.clone()), recover);
+            let value = evaluate(expr, Value::Object(locals_obj.clone()), recover);
             if let Some(value) = value {
                 locals_obj.insert(key.clone(), value);
                 false
@@ -1053,12 +1049,16 @@ pub(crate) fn disabled_dependencies<'a>(
     bindings: &'a hcl::Body,
     resolve: &ResolveContext,
 ) -> std::collections::HashSet<&'a str> {
-    let guards = bindings.blocks().filter(|b| b.identifier() == "dependency").filter_map(|b| {
-        let name = b.labels().first()?.as_str();
-        let guard = b.body().attributes().find(|a| a.key() == "enabled")?.expr();
-        Some((name, guard))
-    });
-    if !bindings.blocks().any(|b| b.identifier() == "dependency") {
+    let mut guards = bindings
+        .blocks()
+        .filter(|b| b.identifier() == "dependency")
+        .filter_map(|b| {
+            let name = b.labels().first()?.as_str();
+            let guard = b.body().attributes().find(|a| a.key() == "enabled")?.expr();
+            Some((name, guard))
+        })
+        .peekable();
+    if guards.peek().is_none() {
         return Default::default();
     }
     let mut ctx = Context::new();
@@ -1090,7 +1090,7 @@ pub(crate) fn disabled_dependencies<'a>(
     );
     with_ambient(snapshot_from(resolve), || {
         let locals = resolve_locals(bindings, resolve, |expr, locals, _| {
-            ctx.declare_var("local", locals.clone());
+            ctx.declare_var("local", locals);
             expr.evaluate(&ctx).ok()
         });
         if let Ok(locals) = locals {
