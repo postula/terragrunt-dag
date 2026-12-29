@@ -1,6 +1,7 @@
 //! Seal and consume reviewed Terragrunt plans using the discovered project order.
 
 use super::DiscoveredProjects;
+use super::report::{JournalEvent, Status};
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -195,25 +196,29 @@ fn consume(
 
     let mut applied = HashSet::new();
     for (index, (unit, plan)) in manifest.units.iter().zip(snapshots).enumerate() {
-        let record = |status: &str| -> Result<()> {
+        let record = |status| -> Result<()> {
             let mut journal = &journal;
-            let event = serde_json::json!({"unit": unit.dir, "status": status, "index": index});
+            let event = serde_json::to_string(&JournalEvent {
+                index,
+                status,
+                unit: unit.dir.clone(),
+            })?;
             writeln!(journal, "{event}")?;
             journal.sync_all()?;
             println!("{event}");
             Ok(())
         };
         let status = if unit.dependencies.iter().any(|dep| !applied.contains(dep)) {
-            "blocked"
+            Status::Blocked
         } else if !manifest.valid_at(now()?) {
-            "expired"
+            Status::Expired
         } else {
             // State persistence failures can dump raw state on either stream.
             let mut options = File::options();
             #[cfg(unix)]
             std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
             let log = options.create_new(true).write(true).open(claims.join(format!("{digest}.{index}.log")))?;
-            record("running")?;
+            record(Status::Running)?;
             let result = Command::new("terragrunt")
                 .current_dir(root.join(&unit.dir))
                 .args(["run", "--no-auto-retry", "--", "apply"])
@@ -225,10 +230,10 @@ fn consume(
             match result {
                 Ok(status) if status.success() => {
                     applied.insert(&unit.dir);
-                    "applied"
+                    Status::Applied
                 }
-                Ok(_) => "failed",
-                Err(_) => "launch_failed",
+                Ok(_) => Status::Failed,
+                Err(_) => Status::LaunchFailed,
             }
         };
         record(status)?;
