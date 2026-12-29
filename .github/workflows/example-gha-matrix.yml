@@ -122,11 +122,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Fake terragrunt plan
         working-directory: tests/fixtures/mixed_live_and_stack/${{ matrix.working-directory }}
+        env:
+          UNIT_JSON: ${{ toJSON(matrix) }}
         run: |
-          echo "Would have run: terragrunt plan in $PWD"
-          echo "  unit:         ${{ matrix.name }}"
-          echo "  layer:        ${{ matrix.layer }}"
-          echo "  dependencies: ${{ join(matrix.dependencies, ', ') }}"
+          printf 'Would have run terragrunt plan in %s\n' "$PWD"
+          printf '%s\n' "$UNIT_JSON" | jq -c '{name, layer, dependencies}'
   fake-plan-layer-1:
     name: "Fake plan (layer 1) - ${{ matrix.name }}"
     needs: [plan-matrix, fake-plan-layer-0]
@@ -139,11 +139,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Fake terragrunt plan
         working-directory: tests/fixtures/mixed_live_and_stack/${{ matrix.working-directory }}
+        env:
+          UNIT_JSON: ${{ toJSON(matrix) }}
         run: |
-          echo "Would have run: terragrunt plan in $PWD"
-          echo "  unit:         ${{ matrix.name }}"
-          echo "  layer:        ${{ matrix.layer }}"
-          echo "  dependencies: ${{ join(matrix.dependencies, ', ') }}"
+          printf 'Would have run terragrunt plan in %s\n' "$PWD"
+          printf '%s\n' "$UNIT_JSON" | jq -c '{name, layer, dependencies}'
   fake-plan-layer-2:
     name: "Fake plan (layer 2) - ${{ matrix.name }}"
     needs: [plan-matrix, fake-plan-layer-1]
@@ -156,11 +156,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Fake terragrunt plan
         working-directory: tests/fixtures/mixed_live_and_stack/${{ matrix.working-directory }}
+        env:
+          UNIT_JSON: ${{ toJSON(matrix) }}
         run: |
-          echo "Would have run: terragrunt plan in $PWD"
-          echo "  unit:         ${{ matrix.name }}"
-          echo "  layer:        ${{ matrix.layer }}"
-          echo "  dependencies: ${{ join(matrix.dependencies, ', ') }}"
+          printf 'Would have run terragrunt plan in %s\n' "$PWD"
+          printf '%s\n' "$UNIT_JSON" | jq -c '{name, layer, dependencies}'
   fake-plan-layer-3:
     name: "Fake plan (layer 3) - ${{ matrix.name }}"
     needs: [plan-matrix, fake-plan-layer-2]
@@ -173,11 +173,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Fake terragrunt plan
         working-directory: tests/fixtures/mixed_live_and_stack/${{ matrix.working-directory }}
+        env:
+          UNIT_JSON: ${{ toJSON(matrix) }}
         run: |
-          echo "Would have run: terragrunt plan in $PWD"
-          echo "  unit:         ${{ matrix.name }}"
-          echo "  layer:        ${{ matrix.layer }}"
-          echo "  dependencies: ${{ join(matrix.dependencies, ', ') }}"
+          printf 'Would have run terragrunt plan in %s\n' "$PWD"
+          printf '%s\n' "$UNIT_JSON" | jq -c '{name, layer, dependencies}'
   fake-plan-layer-4:
     name: "Fake plan (layer 4) - ${{ matrix.name }}"
     needs: [plan-matrix, fake-plan-layer-3]
@@ -190,11 +190,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Fake terragrunt plan
         working-directory: tests/fixtures/mixed_live_and_stack/${{ matrix.working-directory }}
+        env:
+          UNIT_JSON: ${{ toJSON(matrix) }}
         run: |
-          echo "Would have run: terragrunt plan in $PWD"
-          echo "  unit:         ${{ matrix.name }}"
-          echo "  layer:        ${{ matrix.layer }}"
-          echo "  dependencies: ${{ join(matrix.dependencies, ', ') }}"
+          printf 'Would have run terragrunt plan in %s\n' "$PWD"
+          printf '%s\n' "$UNIT_JSON" | jq -c '{name, layer, dependencies}'
   fake-plan-layer-5:
     name: "Fake plan (layer 5) - ${{ matrix.name }}"
     needs: [plan-matrix, fake-plan-layer-4]
@@ -207,11 +207,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Fake terragrunt plan
         working-directory: tests/fixtures/mixed_live_and_stack/${{ matrix.working-directory }}
+        env:
+          UNIT_JSON: ${{ toJSON(matrix) }}
         run: |
-          echo "Would have run: terragrunt plan in $PWD"
-          echo "  unit:         ${{ matrix.name }}"
-          echo "  layer:        ${{ matrix.layer }}"
-          echo "  dependencies: ${{ join(matrix.dependencies, ', ') }}"
+          printf 'Would have run terragrunt plan in %s\n' "$PWD"
+          printf '%s\n' "$UNIT_JSON" | jq -c '{name, layer, dependencies}'
   fake-plan-layer-6:
     name: "Fake plan (layer 6) - ${{ matrix.name }}"
     needs: [plan-matrix, fake-plan-layer-5]
@@ -224,11 +224,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Fake terragrunt plan
         working-directory: tests/fixtures/mixed_live_and_stack/${{ matrix.working-directory }}
+        env:
+          UNIT_JSON: ${{ toJSON(matrix) }}
         run: |
-          echo "Would have run: terragrunt plan in $PWD"
-          echo "  unit:         ${{ matrix.name }}"
-          echo "  layer:        ${{ matrix.layer }}"
-          echo "  dependencies: ${{ join(matrix.dependencies, ', ') }}"
+          printf 'Would have run terragrunt plan in %s\n' "$PWD"
+          printf '%s\n' "$UNIT_JSON" | jq -c '{name, layer, dependencies}'
   fake-plan-layer-7:
     name: "Fake plan (layer 7) - ${{ matrix.name }}"
     needs: [plan-matrix, fake-plan-layer-6]
@@ -241,11 +241,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Fake terragrunt plan
         working-directory: tests/fixtures/mixed_live_and_stack/${{ matrix.working-directory }}
+        env:
+          UNIT_JSON: ${{ toJSON(matrix) }}
         run: |
-          echo "Would have run: terragrunt plan in $PWD"
-          echo "  unit:         ${{ matrix.name }}"
-          echo "  layer:        ${{ matrix.layer }}"
-          echo "  dependencies: ${{ join(matrix.dependencies, ', ') }}"
+          printf 'Would have run terragrunt plan in %s\n' "$PWD"
+          printf '%s\n' "$UNIT_JSON" | jq -c '{name, layer, dependencies}'
   fake-plan-layer-8:
     name: "Fake plan (layer 8) - ${{ matrix.name }}"
     needs: [plan-matrix, fake-plan-layer-7]
@@ -258,11 +258,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Fake terragrunt plan
         working-directory: tests/fixtures/mixed_live_and_stack/${{ matrix.working-directory }}
+        env:
+          UNIT_JSON: ${{ toJSON(matrix) }}
         run: |
-          echo "Would have run: terragrunt plan in $PWD"
-          echo "  unit:         ${{ matrix.name }}"
-          echo "  layer:        ${{ matrix.layer }}"
-          echo "  dependencies: ${{ join(matrix.dependencies, ', ') }}"
+          printf 'Would have run terragrunt plan in %s\n' "$PWD"
+          printf '%s\n' "$UNIT_JSON" | jq -c '{name, layer, dependencies}'
   fake-plan-layer-9:
     name: "Fake plan (layer 9) - ${{ matrix.name }}"
     needs: [plan-matrix, fake-plan-layer-8]
@@ -275,8 +275,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Fake terragrunt plan
         working-directory: tests/fixtures/mixed_live_and_stack/${{ matrix.working-directory }}
+        env:
+          UNIT_JSON: ${{ toJSON(matrix) }}
         run: |
-          echo "Would have run: terragrunt plan in $PWD"
-          echo "  unit:         ${{ matrix.name }}"
-          echo "  layer:        ${{ matrix.layer }}"
-          echo "  dependencies: ${{ join(matrix.dependencies, ', ') }}"
+          printf 'Would have run terragrunt plan in %s\n' "$PWD"
+          printf '%s\n' "$UNIT_JSON" | jq -c '{name, layer, dependencies}'
