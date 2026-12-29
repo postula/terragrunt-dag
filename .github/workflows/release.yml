@@ -149,7 +149,7 @@ jobs:
       - name: Generate SHA256SUMS
         run: |
           cd archives
-          sha256sum *.tar.gz > ../SHA256SUMS
+          sha256sum -- *.tar.gz > ../SHA256SUMS
           cd ..
           cat SHA256SUMS
       - name: Upload SHA256SUMS to release
