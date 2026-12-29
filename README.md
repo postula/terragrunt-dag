@@ -144,6 +144,74 @@ The shape is decided by the flag, not per cell, so the matrix never has heteroge
 
 A unit is marked changed if any of its own source files changed, and (with `--cascade-dependencies`, the default) the change is propagated to its downstream dependents through the DAG.
 
+## Promote saved plans
+
+Two opt-in commands replace CI code for manifest creation, checksum and expiry
+checks, claiming an approval, ordering units and tracking partial failures.
+Use the same root and optional `--filter` in both jobs. Include every resolved
+dependency. Empty selections, cycles, project processing errors and unmaterialized
+stack units are rejected. Check the discovered graph before approval. Static
+discovery cannot evaluate every Terragrunt expression.
+
+### Example for one independent unit
+
+Start with a clean, trusted checkout. Have the planning job write its binary
+plan for `live/api` to `$BUNDLE/api/plan.bin` and inspect it against deployment
+policy. Use a fresh private bundle directory outside the checkout. Mirror each
+unit's root-relative path, placing a root unit's `plan.bin` directly in the bundle.
+
+```bash
+terragrunt-dag seal-plans live --filter api --bundle "$BUNDLE" \
+  --revision "$(git rev-parse HEAD)" --tree "$(git rev-parse 'HEAD^{tree}')" \
+  --target "$ENVIRONMENT/live" --ttl-seconds "$PLAN_TTL_SECONDS"
+```
+
+Sealing creates `manifest.json` once and prints its SHA-256 digest. The manifest
+binds the revision, tree, target, creation and expiration times (Unix seconds),
+ordered units, dependencies and plan checksums. Publish the exact bundle to
+encrypted, immutable storage. Bind the digest to the review through a trusted
+channel separate from the downloaded artifacts.
+
+In a separately authorized job, restore the bundle. Recheck the source run,
+latest approval, checkout, target and policy. This example promotes the same
+commit that produced the plan.
+
+```bash
+terragrunt-dag apply-plans live --filter api --bundle "$BUNDLE" \
+  --revision "$(git rev-parse HEAD)" --tree "$(git rev-parse 'HEAD^{tree}')" \
+  --target "$ENVIRONMENT/live" --digest "$APPROVED_DIGEST" --claims "$CLAIMS"
+```
+
+For merges, independently verify that the reviewed source belongs to the current
+merge and supply that source revision with the actual deployment tree. The CLI
+compares caller-supplied identities. It cannot authenticate them or detect
+uncommitted inputs. Keep authorization, credentials, plan inspection, source and
+target policy, supersession, PR comments and status updates in CI. Pin trusted
+binaries and control the checkout, hooks, temporary directory and environment.
+
+### Claims and recovery
+
+All consumers need the same pre-existing private, durable `--claims` directory
+with atomic exclusive file creation. After verifying every plan the CLI creates
+`<digest>.jsonl`. That journal is also the permanent claim, even when empty.
+Isolated runner disks alone cannot prevent replay. With object storage, have CI
+atomically create a shared claim keyed by the approved digest before starting
+the command. Only the successful creator may proceed, once. Treat ambiguous
+writes as consumed. Persist the local journal and recovery files securely even
+when the job fails.
+
+The CLI checks expiry before claiming and before each unit. It passes private
+copies of the verified bytes to Terragrunt in DAG order with automatic retries
+disabled. A failure blocks dependents while independent branches can finish.
+Incomplete runs exit nonzero. Standard output and the journal contain JSON lines
+with the unit, zero-based index and status. A final `running` means the outcome
+is unknown.
+
+Treat `<digest>.<index>.log` in the claims directory and any `errored.tfstate`
+under unit directories or caches as sensitive. Secure them before runner cleanup.
+Reconcile state and actual resources, then generate and review fresh plans.
+Never delete a claim to retry or reseal stale plans.
+
 ## Performance
 
 Target: <500ms for 800 projects. Uses rayon for parallel processing and caches parsed configs.
