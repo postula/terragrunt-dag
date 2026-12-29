@@ -1277,3 +1277,22 @@ dependency "data" {
     repo.commit();
     repo.check(&["--strict"], &["service", "service"]);
 }
+
+#[test]
+fn filtered_graphs_distinguish_excluded_dependencies_from_missing_targets() {
+    let repo = Repo::new(ROOT);
+    let output = repo.run(&["--strict", "--filter", "**/app"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.stderr.is_empty());
+    let repo = runtime_stack();
+    materialize(&repo, "before");
+    for flags in [&[GENERATED, "--filter", "**/app"][..], &[GENERATED, "--strict", "--filter", "**/app"]] {
+        let output = repo.run(flags);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let matrix: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(matrix["include"].as_array().unwrap().len(), 1);
+        assert!(output.stderr.is_empty());
+    }
+    repo.write(GENERATED_APP, "links = { db = \"absent\" }\n");
+    assert!(!repo.run(&[GENERATED, "--filter", "**/app"]).status.success());
+}
