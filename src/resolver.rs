@@ -346,10 +346,7 @@ pub fn find_in_parent_folders(from: &Utf8Path, filename: &str) -> Option<Utf8Pat
             return Some(candidate);
         }
 
-        match current.parent() {
-            Some(parent) => current = parent.to_path_buf(),
-            None => return None,
-        }
+        current = current.parent()?.to_path_buf();
     }
 }
 
@@ -373,10 +370,7 @@ pub fn find_repo_root(from: &Utf8Path) -> Option<Utf8PathBuf> {
             return Some(current);
         }
 
-        match current.parent() {
-            Some(parent) => current = parent.to_path_buf(),
-            None => return None,
-        }
+        current = current.parent()?.to_path_buf();
     }
 }
 

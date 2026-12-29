@@ -96,12 +96,11 @@ impl Visit for Reads {
             // A subprocess or an opaque file read can consume the generated
             // values file without ever referring to the HCL variable.
             "run_cmd" => self.whole = true,
-            "file" | "filebase64" | "read_tfvars_file" | "templatefile" => {
+            "file" | "filebase64" | "read_tfvars_file" | "templatefile"
                 if !matches!(call.args.get(0), Some(Expression::String(s))
-                    if Utf8Path::new(s.as_str()).file_name() != Some("terragrunt.values.hcl"))
-                {
-                    self.whole = true;
-                }
+                    if Utf8Path::new(s.as_str()).file_name() != Some("terragrunt.values.hcl")) =>
+            {
+                self.whole = true;
             }
             _ => {}
         }
