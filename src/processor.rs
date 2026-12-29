@@ -40,7 +40,7 @@ pub enum ProjectResult {
 #[derive(Debug, Clone)]
 pub(crate) struct CachedConfig {
     pub deps: Vec<ExtractedDep>,
-    chart_inputs: Vec<crate::parser::PathExpr>,
+    local_paths: Vec<crate::local_paths::Reference>,
     pub has_terraform_block: bool,
 }
 
@@ -63,7 +63,7 @@ pub struct StackBinding {
 /// Thread-safe for parallel processing with rayon.
 /// Caches parsed configs to avoid re-parsing the same file.
 pub struct ParseCache {
-    pub(crate) charts: crate::charts::ChartCache,
+    pub(crate) paths: crate::local_paths::PathCache,
     /// Map from canonicalized file path to parsed config
     cache: RwLock<HashMap<Utf8PathBuf, CachedConfig>>,
     /// Bound values keyed by absolute expanded-unit directory.
@@ -79,15 +79,15 @@ impl ParseCache {
     pub fn new() -> Self {
         Self {
             cache: RwLock::new(HashMap::new()),
-            charts: Default::default(),
+            paths: Default::default(),
             stack_bindings: RwLock::new(HashMap::new()),
             stack_parses: RwLock::new(HashMap::new()),
         }
     }
 
-    /// Retain changed chart metadata so a deleted chart still matches its consumers.
+    /// Retain changed paths so deleted files and directories still match their consumers.
     pub fn set_changed_files(&self, files: &std::collections::HashSet<std::path::PathBuf>) {
-        self.charts.set_changed_files(files);
+        self.paths.set_changed_files(files);
     }
 
     /// Get or parse a config file, returning the full config.
@@ -104,10 +104,9 @@ impl ParseCache {
         }
 
         // Parse and cache
-        let mut chart_inputs = Vec::new();
-        let parsed = crate::parser::parse_with_inputs(path, &mut chart_inputs)?;
+        let (parsed, local_paths) = crate::parser::parse_with_references(path)?;
         let cached = CachedConfig {
-            chart_inputs,
+            local_paths,
             deps: parsed.deps,
             has_terraform_block: parsed.has_terraform_block,
         };
@@ -421,7 +420,7 @@ fn load_config_recursive(config_path: &Utf8Path, ctx: &mut LoadContext) -> Resul
     };
     let dep_resolve_ctx = dep_resolve_ctx.as_ref().unwrap_or(&resolve_ctx);
 
-    ctx.cache.charts.input_watches(&config.chart_inputs, &resolve_ctx, ctx.watch_files);
+    ctx.cache.paths.config_watches(&config.local_paths, &resolve_ctx, ctx.watch_files);
 
     // Process each dependency
     for dep in deps {
@@ -471,7 +470,7 @@ fn load_config_recursive(config_path: &Utf8Path, ctx: &mut LoadContext) -> Resul
             DependencyKind::TerraformSource => {
                 if let Some(resolved) = resolve_ctx.resolve(&dep.path) {
                     if let Some(root) = resolve_ctx.repo_root() {
-                        ctx.cache.charts.module_watches(&resolved, root, &config.chart_inputs, ctx.watch_files);
+                        ctx.cache.paths.module_watches(&resolved, root, &config.local_paths, ctx.watch_files);
                     }
                     ctx.watch_files.push(resolved);
                 }

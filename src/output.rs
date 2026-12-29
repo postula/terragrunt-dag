@@ -548,11 +548,11 @@ pub(crate) fn looks_like_directory(path: &camino::Utf8Path) -> bool {
 
 /// Convert a watch file path to the appropriate pattern for CI tools.
 /// For directories (terraform modules), adds /**/*.tf glob pattern.
-fn to_watch_pattern(relative_path: String) -> String {
+fn to_watch_pattern(relative_path: String, watch: &camino::Utf8Path) -> String {
     // Check if this looks like a directory (terraform module source)
     // by checking if it has no file extension
     let path = camino::Utf8Path::new(&relative_path);
-    if !relative_path.contains(['*', '?', '[']) && looks_like_directory(path) {
+    if !relative_path.contains(['*', '?', '[']) && looks_like_directory(path) && !watch.is_file() {
         format!("{}/**/*.tf", relative_path)
     } else {
         relative_path
@@ -633,7 +633,7 @@ fn generate_atlantis(projects: &[Project], config: &OutputConfig) -> Result<Stri
             for watch_file in &p.watch_files {
                 let relative_to_project = compute_relative_path(&p.dir, watch_file);
                 // For directories (terraform modules), add /**/*.tf pattern
-                let pattern = to_watch_pattern(relative_to_project);
+                let pattern = to_watch_pattern(relative_to_project, watch_file);
                 when_modified.push(pattern);
             }
 
@@ -698,7 +698,7 @@ fn generate_digger(projects: &[Project], config: &OutputConfig) -> Result<String
             for watch_file in &p.watch_files {
                 let relative_to_project = compute_relative_path(&p.dir, watch_file);
                 // For directories (terraform modules), add /**/*.tf pattern
-                let with_glob = to_watch_pattern(relative_to_project);
+                let with_glob = to_watch_pattern(relative_to_project, watch_file);
                 // Ensure path starts with ../ for Digger to resolve it from project dir
                 let pattern = if with_glob.starts_with("..") {
                     with_glob

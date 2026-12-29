@@ -9,8 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Local Helm chart directories referenced through Terraform `helm_release`
-  resources or Terragrunt inputs are watched even outside the scan directory.
+- Change detection follows local files and directories outside the scan
+  directory, including Helm charts, templates, policies and scripts. It
+  recognizes Terraform and Terragrunt file functions and explicit read markers.
 - `--compare-stack-values` with `--format gha --base-ref` compares generated
   units with the merge base by source and the evaluated keys each unit reads.
   Uncertain reads retain broader comparison. File watches and dependency
