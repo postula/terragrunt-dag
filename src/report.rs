@@ -56,9 +56,9 @@ struct Unit {
     text: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Status {
+pub(super) enum Status {
     Failed,
     Changed,
     Unchanged,
@@ -113,18 +113,18 @@ impl Unit {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Event {
-    index: usize,
-    unit: String,
-    status: Status,
+pub(super) struct JournalEvent {
+    pub index: usize,
+    pub status: Status,
+    pub unit: String,
 }
 
 fn journal(reader: impl BufRead) -> Result<Input> {
     let mut units: Vec<Unit> = Vec::new();
     for line in reader.lines() {
-        let event: Event = serde_json::from_str(&line?).map_err(|_| "Invalid apply journal record")?;
+        let event: JournalEvent = serde_json::from_str(&line?).map_err(|_| "Invalid apply journal record")?;
         if matches!(event.status, Status::Changed | Status::Unchanged) {
             return Err("Unexpected plan status in apply journal".into());
         }
