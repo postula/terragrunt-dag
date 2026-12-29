@@ -201,7 +201,10 @@ For example, a literal dependency can still resolve when a sibling field
 needs a runtime lookup. Strict scans and saved plans reject unresolved
 dependency paths. A matrix scan stops if it cannot enumerate a stack.
 Use `--strict` for JSON, YAML, Atlantis or Digger when a partial graph is
-unacceptable. Their default remains best-effort with warnings.
+unacceptable. Their default remains best-effort with warnings. For graph
+output, `--filter` can omit a known prerequisite. Strict mode still rejects
+a target absent from discovery. Saved plans require all prerequisites in
+the selected graph.
 
 A dependency with `enabled = false` contributes no edge. The scanner can
 also prove some conditions false using unit values, locals and literal locals

@@ -209,6 +209,7 @@ struct DiscoveredProjects {
     projects: Vec<Project>,
     changed_files: Option<HashSet<PathBuf>>,
     changed_units: HashSet<String>,
+    excluded_dirs: HashSet<String>,
 }
 
 /// List the emitted projects on stderr so tools that consume stdout (Atlantis
@@ -338,11 +339,18 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
         }
     }
 
-    let filtered_paths = if let Some(ref pattern) = cli.filter {
-        filter_projects(expanded.unit_dirs, pattern, &root)?
-    } else {
-        expanded.unit_dirs
+    let mut excluded_dirs = HashSet::new();
+    let pattern = cli.filter.as_deref().map(glob::Pattern::new).transpose()?;
+    let mut included = |dir: &Utf8Path| {
+        if let Some(pattern) = &pattern
+            && !pattern.matches(dir.strip_prefix(&root).unwrap_or(dir).as_str())
+        {
+            excluded_dirs.insert(dir.to_string());
+            return false;
+        }
+        true
     };
+    let filtered_paths: Vec<_> = expanded.unit_dirs.into_iter().filter(|dir| included(dir)).collect();
 
     if cli.verbose {
         eprintln!("Processing {} projects (after filter)", filtered_paths.len());
@@ -405,13 +413,7 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
         }
     }
 
-    // Append synthetic stack-generated projects (filtered by pattern if set).
-    let synthetic = if let Some(ref pattern) = cli.filter {
-        filter_synthetic(expanded.synthetic_projects, pattern, &root)?
-    } else {
-        expanded.synthetic_projects
-    };
-    projects.extend(synthetic);
+    projects.extend(expanded.synthetic_projects.into_iter().filter(|p| included(&p.dir)));
 
     if cli.verbose {
         eprintln!("Successfully processed {} projects", projects.len());
@@ -425,6 +427,7 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
         projects,
         changed_files,
         changed_units,
+        excluded_dirs,
     })
 }
 
@@ -458,7 +461,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     // Dependencies that match no emitted unit are dropped during layering, so
     // the affected units land in layer 0 as if they were independent.
-    let linkage = analyze_dependency_linkage(&discovered.projects);
+    let mut linkage = analyze_dependency_linkage(&discovered.projects);
+    // A filter can intentionally omit every prerequisite of an emitted unit.
+    // Saved plans still validate the complete selected graph separately.
+    linkage.dangling.retain(|d| !discovered.excluded_dirs.contains(&d.target));
     if !linkage.dangling.is_empty() {
         if linkage.is_fully_collapsed() {
             eprintln!(
@@ -485,7 +491,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        if strict && (cli.filter.is_none() || linkage.is_fully_collapsed()) {
+        if strict {
             return Err("Dependency targets missing from the emitted graph".into());
         }
     }
@@ -564,51 +570,6 @@ fn build_output_config(
         gha_max_units_per_layer: cli.max_units_per_layer,
         gha_units_per_job: cli.units_per_job,
     })
-}
-
-/// Filter project paths by glob pattern
-fn filter_projects(
-    paths: Vec<Utf8PathBuf>,
-    pattern: &str,
-    base_dir: &Utf8PathBuf,
-) -> Result<Vec<Utf8PathBuf>, Box<dyn std::error::Error>> {
-    use glob::Pattern;
-
-    let glob_pattern = Pattern::new(pattern)?;
-
-    Ok(paths
-        .into_iter()
-        .filter(|path| {
-            // Try to match against relative path from base_dir
-            if let Ok(relative) = path.strip_prefix(base_dir) {
-                glob_pattern.matches(relative.as_str())
-            } else {
-                glob_pattern.matches(path.as_str())
-            }
-        })
-        .collect())
-}
-
-/// Filter synthetic projects by glob pattern
-fn filter_synthetic(
-    projects: Vec<Project>,
-    pattern: &str,
-    base_dir: &Utf8PathBuf,
-) -> Result<Vec<Project>, Box<dyn std::error::Error>> {
-    use glob::Pattern;
-
-    let glob_pattern = Pattern::new(pattern)?;
-
-    Ok(projects
-        .into_iter()
-        .filter(|p| {
-            if let Ok(relative) = p.dir.strip_prefix(base_dir) {
-                glob_pattern.matches(relative.as_str())
-            } else {
-                glob_pattern.matches(p.dir.as_str())
-            }
-        })
-        .collect())
 }
 
 /// Build dependency edges from projects
