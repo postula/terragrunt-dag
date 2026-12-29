@@ -97,10 +97,21 @@ pub struct TerragruntConfig {
 
 /// Parse a terragrunt.hcl file
 pub fn parse_terragrunt_file(path: &camino::Utf8Path) -> Result<TerragruntConfig, ParseError> {
+    parse_with_inputs(path, &mut Vec::new())
+}
+
+pub(crate) fn parse_with_inputs(
+    path: &camino::Utf8Path,
+    inputs: &mut Vec<PathExpr>,
+) -> Result<TerragruntConfig, ParseError> {
     let content = std::fs::read_to_string(path)?;
     let body: hcl::Body = hcl::from_str(&content).map_err(|e| ParseError::HclError(e.to_string()))?;
 
     let mut config = TerragruntConfig::default();
+
+    for attr in body.attributes().filter(|a| a.key() == "inputs") {
+        crate::charts::input_paths(attr.expr(), inputs);
+    }
 
     // Extract dependency blocks
     for block in body.blocks() {

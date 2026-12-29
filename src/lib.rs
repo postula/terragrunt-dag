@@ -4,6 +4,7 @@
 //! project dependencies in various formats (JSON, YAML, Atlantis, Digger).
 
 pub mod changes;
+mod charts;
 pub mod cycle;
 pub mod discovery;
 pub mod hcl_eval;

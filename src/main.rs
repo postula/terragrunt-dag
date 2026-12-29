@@ -266,8 +266,19 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
             options,
         )?
     } else {
+        let changed = match (&cli.command, &cli.format, &cli.base_ref) {
+            (None, Format::Gha, Some(base_ref)) => {
+                let paths = changes::diff_against(base_ref, root.as_std_path()).unwrap_or_else(|e| {
+                    eprintln!("Warning: git diff failed, treating all units as unchanged: {e}");
+                    HashSet::new()
+                });
+                cache.set_changed_files(&paths);
+                Some(paths)
+            }
+            _ => None,
+        };
         let expanded = stack::expand_with_options(discovered.units, &discovered.stack_files, &cache, options);
-        (expanded, None)
+        (expanded, changed)
     };
 
     if cli.verbose && !expanded.synthetic_projects.is_empty() {
@@ -458,7 +469,7 @@ fn build_output_config(
     cli: &Cli,
     root: &Utf8PathBuf,
     format: OutputFormat,
-    compared: Option<HashSet<PathBuf>>,
+    changed_files: Option<HashSet<PathBuf>>,
 ) -> Result<OutputConfig, Box<dyn std::error::Error>> {
     if format != OutputFormat::Gha {
         let format_name = format_label(format);
@@ -484,23 +495,6 @@ fn build_output_config(
             eprintln!("Warning: --units-per-job is ignored for --format {} (only used by --format gha)", format_name);
         }
     }
-
-    // Resolve the git diff only for --format gha when --base-ref is provided.
-    // On failure, warn and fall back to an empty set (i.e. nothing changed).
-    let changed_files = match (format, &cli.base_ref) {
-        _ if cli.compare_stack_values => compared,
-        (OutputFormat::Gha, Some(base_ref)) => {
-            let repo_root = std::path::Path::new(root.as_str());
-            match changes::diff_against(base_ref, repo_root) {
-                Ok(set) => Some(set),
-                Err(e) => {
-                    eprintln!("Warning: git diff failed, treating all units as unchanged: {}", e);
-                    Some(std::collections::HashSet::new())
-                }
-            }
-        }
-        _ => None,
-    };
 
     Ok(OutputConfig {
         base_dir: cli

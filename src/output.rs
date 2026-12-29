@@ -552,7 +552,7 @@ fn to_watch_pattern(relative_path: String) -> String {
     // Check if this looks like a directory (terraform module source)
     // by checking if it has no file extension
     let path = camino::Utf8Path::new(&relative_path);
-    if looks_like_directory(path) {
+    if !relative_path.contains(['*', '?', '[']) && looks_like_directory(path) {
         format!("{}/**/*.tf", relative_path)
     } else {
         relative_path

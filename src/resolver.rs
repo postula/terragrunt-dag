@@ -371,7 +371,7 @@ fn lookup_values_string(bound: &hcl::Value, keys: &[String]) -> Option<String> {
 
 /// Normalize a path by resolving . and .. components.
 /// Does NOT require the path to exist (pure string manipulation).
-fn normalize_path(path: &Utf8Path) -> Utf8PathBuf {
+pub(crate) fn normalize_path(path: &Utf8Path) -> Utf8PathBuf {
     use camino::Utf8Component;
 
     let mut components = Vec::new();

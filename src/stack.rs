@@ -625,11 +625,15 @@ fn build_synthetic_project(
                 };
                 crate::processor::process_synthetic_unit(&anchor, cache, true, bound_values.cloned())
             } else {
+                let mut watch_files = base_watches();
+                if let Some(root) = crate::resolver::find_repo_root(unit_dir) {
+                    cache.charts.module_watches(source_module, &root, &[], &mut watch_files);
+                }
                 return Project {
                     name: derive_project_name(unit_dir),
                     dir: unit_dir.to_path_buf(),
                     project_dependencies: Vec::new(),
-                    watch_files: base_watches(),
+                    watch_files,
                     has_terraform_source: true,
                 };
             }

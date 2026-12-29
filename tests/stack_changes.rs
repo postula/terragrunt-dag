@@ -396,3 +396,176 @@ fn all_branches_and_nested_expressions_count_as_reads() {
     );
     repo.check(&[COMPARE, DIRECT], ALL);
 }
+
+fn chart_repo() -> Repo {
+    let repo = Repo::new("");
+    repo.write(
+        "live/service/terragrunt.hcl",
+        r#"terraform {
+  source = "${get_repo_root()}//modules/service"
+}"#,
+    );
+    repo.write(
+        "modules/service/main.tf",
+        r#"module "nested" {
+  source = "../release"
+}
+resource "helm_release" "remote" {
+  repository = "https://example.com"
+  chart = "remote"
+}
+# chart = "${path.module}/../../charts/other"
+"#,
+    );
+    repo.write(
+        "modules/release/main.tf",
+        r#"resource "helm_release" "app" {
+  chart = "${path.module}/../../charts/web.v2"
+}
+module "cycle" {
+  source = "../service"
+}"#,
+    );
+    repo.write(
+        "live/consumer/terragrunt.hcl",
+        r#"terraform {
+  source = "."
+}
+dependency "service" {
+  config_path = "../service"
+}"#,
+    );
+    repo.write(
+        "live/input/terragrunt.hcl",
+        r#"terraform {
+  source = "."
+}
+inputs = { releases = [{ location = "../../charts/web.v2" }] }"#,
+    );
+    repo.write(
+        "live/other/terragrunt.hcl",
+        r#"terraform {
+  source = "."
+}
+inputs = { location = "${get_repo_root()}/charts/other" }"#,
+    );
+    repo.write("charts/web.v2/Chart.yaml", "name: web\nversion: 1.0.0\n");
+    repo.write("charts/web.v2/templates/deployment.yaml", "# original");
+    repo.write("charts/other/Chart.yaml", "name: other\nversion: 1.0.0\n");
+    repo.write("charts/other/values.yaml", "enabled: true\n");
+    repo.commit();
+    repo.git(&["branch", "-f", "base"]);
+    repo
+}
+
+#[test]
+fn sibling_chart_template_changes_select_only_consumers_and_dependents() {
+    let repo = chart_repo();
+    repo.write("charts/web.v2/templates/deployment.yaml", "# changed");
+    repo.commit();
+    for args in [vec![DIRECT], vec![DIRECT, COMPARE]] {
+        repo.check(&args, &["input", "service"]);
+    }
+    repo.check(&["--gha-filter-unchanged"], &["consumer", "input", "service"]);
+    repo.check(&[COMPARE], &["consumer", "input", "service"]);
+}
+
+#[test]
+fn deleted_chart_and_renamed_templates_are_still_watched() {
+    let repo = chart_repo();
+    repo.git(&["mv", "charts/web.v2/templates/deployment.yaml", "elsewhere.yaml"]);
+    repo.commit();
+    repo.check(&[DIRECT], &["input", "service"]);
+    repo.git(&["branch", "-f", "base"]);
+    repo.git(&["rm", "-qr", "charts/web.v2"]);
+    repo.commit();
+    repo.check(&[DIRECT], &["input", "service"]);
+    repo.check(&[DIRECT, COMPARE], &["input", "service"]);
+}
+
+#[test]
+fn chart_root_files_and_ci_globs_work_outside_the_scan_root() {
+    let repo = chart_repo();
+    repo.write("charts/other/values.yaml", "enabled: false\n");
+    repo.commit();
+    repo.check(&[], &["other"]);
+    for format in ["atlantis", "digger"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_terragrunt-dag"))
+            .current_dir(repo.0.path())
+            .args(["live", "--format", format])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let yaml = String::from_utf8(out.stdout).unwrap();
+        assert!(yaml.contains("../../charts/web.v2/**/*"), "{yaml}");
+        assert!(!yaml.contains("charts/web.v2/**/*/"), "{yaml}");
+    }
+}
+
+#[test]
+fn stack_units_watch_local_chart_sources_and_bound_input_paths() {
+    let repo = Repo::new(
+        r#"
+unit "direct" {
+  source = "../modules/direct"
+  path = "direct"
+}
+unit "bound" {
+  source = "../modules/bound"
+  path = "bound"
+  values = { directory = "${get_repo_root()}/charts/one" }
+}
+unit "sibling" {
+  source = "../modules/bound"
+  path = "sibling"
+  values = { directory = "${get_repo_root()}/charts/two" }
+}
+"#,
+    );
+    repo.write(
+        "modules/direct/main.tf",
+        r#"resource "helm_release" "direct" {
+  chart = "../../charts/one"
+}"#,
+    );
+    repo.write(
+        "modules/bound/terragrunt.hcl",
+        r#"terraform {
+  source = "."
+}
+inputs = { directory = values.directory }"#,
+    );
+    for name in ["one", "two"] {
+        repo.write(&format!("charts/{name}/Chart.yaml"), "version: 1.0.0\n");
+    }
+    repo.commit();
+    repo.git(&["branch", "-f", "base"]);
+    repo.write("charts/one/templates/éxample.tpl", "new");
+    repo.commit();
+    repo.check(&[DIRECT], &["bound", "direct"]);
+    repo.check(&[COMPARE, DIRECT], &["bound", "direct"]);
+}
+
+#[test]
+fn relative_input_can_be_consumed_from_the_terraform_module() {
+    let repo = chart_repo();
+    repo.write(
+        "live/nested/adapter/terragrunt.hcl",
+        r#"terraform {
+  source = "../../../modules/adapter"
+}
+inputs = { directory = "../../charts/other" }"#,
+    );
+    repo.write(
+        "modules/adapter/main.tf",
+        r#"resource "helm_release" "chart" {
+  chart = var.directory
+}"#,
+    );
+    repo.write("modules/service/remote/Chart.yaml", "name: remote");
+    repo.commit();
+    repo.git(&["branch", "-f", "base"]);
+    repo.write("charts/other/values.yaml", "edited");
+    repo.commit();
+    repo.check(&[DIRECT], &["adapter", "other"]);
+}
