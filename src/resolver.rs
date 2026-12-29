@@ -73,21 +73,7 @@ pub struct ResolveContext {
 impl ResolveContext {
     /// Create a new resolution context for a project directory
     pub fn new(project_dir: Utf8PathBuf) -> Self {
-        Self {
-            config_dir: project_dir.clone(),
-            project_dir,
-            values: None,
-            locals: None,
-            parent_dir: None,
-            options: ResolveOptions::default(),
-            eval_report: None,
-            file_io_seen: None,
-            stack_file: None,
-            repo_root: OnceCell::new(),
-            comparing: false,
-            generated: false,
-            unit: None,
-        }
+        Self::for_included_config(project_dir.clone(), project_dir)
     }
 
     /// Create a context for an included config file
@@ -213,84 +199,24 @@ impl ResolveContext {
                 fmt,
                 args,
             } => {
-                // Resolve all arguments first
-                let resolved_args: Option<Vec<String>> = args
-                    .iter()
-                    .map(|arg| match arg {
-                        PathExpr::Literal(s) => Some(s.clone()),
-                        PathExpr::HclExpr(e) => self.evaluate_hcl_to_string(e),
-                        PathExpr::ValuesRef(keys) => lookup_values_string(self.values.as_ref()?, keys),
-                        _ => self.resolve(arg).map(|p| p.to_string()),
-                    })
-                    .collect();
-
-                match resolved_args {
-                    Some(args) => {
-                        // Only the original format string supplies placeholders.
-                        let Some(result) =
-                            crate::hcl_eval::format_string(fmt, args.into_iter().map(hcl::Value::String)).ok()
-                        else {
-                            return vec![];
-                        };
-                        // If result is a relative path, join with config_dir
-                        // If it's already absolute (starts with /), normalize directly
-                        let path = if result.starts_with('/') {
-                            Utf8PathBuf::from(result)
-                        } else {
-                            self.config_dir.join(&result)
-                        };
-                        vec![normalize_path(&path)]
-                    }
-                    None => vec![],
-                }
+                let Some(args) = args.iter().map(|arg| self.fragment(arg)).collect::<Option<Vec<_>>>() else {
+                    return vec![];
+                };
+                // Format once so placeholders in the arguments remain literal.
+                let Ok(path) = crate::hcl_eval::format_string(fmt, args.into_iter().map(hcl::Value::String)) else {
+                    return vec![];
+                };
+                vec![normalize_path(&self.config_dir.join(path))]
             }
 
             PathExpr::Interpolation(parts) => {
-                // Resolve each part and concatenate them
-                // IMPORTANT: Literals within interpolations are string fragments,
-                // not full paths to be resolved. Only function calls get resolved.
                 if parts.is_empty() {
                     return vec![];
                 }
-
-                let mut result = String::new();
-
-                for part in parts {
-                    match part {
-                        // Literals in interpolation are string fragments - use as-is
-                        PathExpr::Literal(s) => {
-                            result.push_str(s);
-                        }
-                        PathExpr::ValuesRef(keys) => {
-                            let Some(fragment) = self.values.as_ref().and_then(|v| lookup_values_string(v, keys))
-                            else {
-                                return vec![];
-                            };
-                            result.push_str(&fragment);
-                        }
-                        // Raw HCL expressions evaluate to a string fragment
-                        // (e.g. `${local.unseal_type}` → "gcp"). Splice the
-                        // raw string in without re-resolving as a path.
-                        PathExpr::HclExpr(expr) => {
-                            let Some(fragment) = self.evaluate_hcl_to_string(expr) else {
-                                return vec![];
-                            };
-                            result.push_str(&fragment);
-                        }
-                        // Other expressions need to be resolved
-                        _ => match self.resolve(part) {
-                            Some(resolved) => {
-                                result.push_str(resolved.as_str());
-                            }
-                            None => {
-                                return vec![];
-                            }
-                        },
-                    }
-                }
-
-                // Parse the concatenated result as a path and normalize it
-                vec![normalize_path(&self.config_dir.join(result))]
+                let Some(path) = parts.iter().map(|part| self.fragment(part)).collect::<Option<String>>() else {
+                    return vec![];
+                };
+                vec![normalize_path(&self.config_dir.join(path))]
             }
 
             PathExpr::Conditional {
@@ -303,25 +229,30 @@ impl ResolveContext {
                 results
             }
 
-            PathExpr::ValuesRef(keys) => {
-                let Some(bound) = self.values.as_ref() else {
-                    return vec![];
-                };
-                let Some(literal) = lookup_values_string(bound, keys) else {
-                    return vec![];
-                };
-                // Reuse Literal resolution semantics: join with config_dir + normalize.
-                self.resolve_all(&PathExpr::Literal(literal))
+            PathExpr::ValuesRef(_) | PathExpr::HclExpr(_) => {
+                self.fragment(path_expr).map(|s| normalize_path(&self.config_dir.join(s))).into_iter().collect()
             }
-
-            PathExpr::HclExpr(expr) => self.resolve_hcl_expr(expr),
 
             PathExpr::Unresolvable {
                 ..
-            } => {
-                // Can't resolve - return empty vec
-                vec![]
-            }
+            } => vec![],
+        }
+    }
+
+    // Fragments in templates and format arguments must stay relative until
+    // the complete path is assembled.
+    fn fragment(&self, expr: &PathExpr) -> Option<String> {
+        match expr {
+            PathExpr::Literal(s) => Some(s.clone()),
+            PathExpr::ValuesRef(keys) => lookup_values_string(self.values.as_ref()?, keys),
+            PathExpr::HclExpr(expr) => match self.evaluate(expr) {
+                Some(hcl::Value::String(s)) => Some(s),
+                _ => {
+                    self.record_source_path_failure();
+                    None
+                }
+            },
+            _ => self.resolve(expr).map(Utf8PathBuf::into_string),
         }
     }
 
@@ -346,42 +277,6 @@ impl ResolveContext {
         }
         let paths = self.resolve_all(path);
         (!paths.is_empty()).then_some(paths)
-    }
-
-    /// Evaluate a raw HCL expression and, on success, feed the resulting
-    /// string back through `Literal` resolution. Records a soft failure if
-    /// evaluation fails so the CLI can escalate under `--strict`.
-    fn resolve_hcl_expr(&self, expr: &hcl::Expression) -> Vec<Utf8PathBuf> {
-        let values = self.values.clone().unwrap_or_else(|| hcl::Value::Object(hcl::Map::new()));
-        let locals = self.locals.clone().unwrap_or_else(|| hcl::Value::Object(hcl::Map::new()));
-        let ctx = crate::hcl_eval::build_context(&values, &locals, self);
-        match crate::hcl_eval::evaluate_expression_with_ctx(expr, &ctx, self) {
-            Ok(hcl::Value::String(s)) => self.resolve_all(&PathExpr::Literal(s)),
-            Ok(_) => {
-                self.record_source_path_failure();
-                vec![]
-            }
-            Err(_) => {
-                self.record_source_path_failure();
-                vec![]
-            }
-        }
-    }
-
-    /// Evaluate a raw HCL expression and return the resulting string
-    /// without applying path-resolution semantics. Used to splice
-    /// `${expr}` fragments into an enclosing interpolation.
-    fn evaluate_hcl_to_string(&self, expr: &hcl::Expression) -> Option<String> {
-        let values = self.values.clone().unwrap_or_else(|| hcl::Value::Object(hcl::Map::new()));
-        let locals = self.locals.clone().unwrap_or_else(|| hcl::Value::Object(hcl::Map::new()));
-        let ctx = crate::hcl_eval::build_context(&values, &locals, self);
-        match crate::hcl_eval::evaluate_expression_with_ctx(expr, &ctx, self) {
-            Ok(hcl::Value::String(s)) => Some(s),
-            _ => {
-                self.record_source_path_failure();
-                None
-            }
-        }
     }
 
     /// Get the repository root (directory containing .git).

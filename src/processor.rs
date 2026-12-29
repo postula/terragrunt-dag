@@ -3,9 +3,9 @@
 //! This module provides simple, testable parallel processing of discovered
 //! terragrunt projects using rayon.
 
-use std::collections::HashMap;
-use std::sync::RwLock;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rayon::prelude::*;
@@ -38,12 +38,11 @@ pub enum ProjectResult {
 }
 
 /// Cached config data
-#[derive(Debug, Clone)]
-pub(crate) struct CachedConfig {
-    pub deps: Vec<ExtractedDep>,
+struct CachedConfig {
+    deps: Vec<ExtractedDep>,
     local_paths: Vec<crate::local_paths::Reference>,
-    bindings: std::sync::Arc<hcl::Body>,
-    pub has_terraform_block: bool,
+    bindings: hcl::Body,
+    has_terraform_block: bool,
 }
 
 /// Bound values for a synthetic stack unit.
@@ -69,7 +68,7 @@ pub struct ParseCache {
     unresolved_dependencies: AtomicBool,
     pub(crate) paths: crate::local_paths::PathCache,
     /// Map from canonicalized file path to parsed config
-    cache: RwLock<HashMap<Utf8PathBuf, CachedConfig>>,
+    cache: RwLock<HashMap<Utf8PathBuf, Arc<CachedConfig>>>,
     /// Bound values keyed by absolute expanded-unit directory.
     pub stack_bindings: RwLock<HashMap<Utf8PathBuf, StackBinding>>,
     /// Parsed `terragrunt.stack.hcl` files keyed by canonical path. Avoids
@@ -118,7 +117,7 @@ impl ParseCache {
     /// Get or parse a config file, returning the full config.
     ///
     /// Returns cached result if available, otherwise parses and caches.
-    pub(crate) fn get_or_parse_config(&self, path: &Utf8Path) -> Result<CachedConfig, ProcessError> {
+    fn get_or_parse_config(&self, path: &Utf8Path) -> Result<Arc<CachedConfig>, ProcessError> {
         // Normalize path for cache key
         let key = path.canonicalize_utf8().unwrap_or_else(|_| path.to_path_buf());
 
@@ -130,12 +129,12 @@ impl ParseCache {
 
         // Parse and cache
         let (parsed, local_paths, bindings) = crate::parser::parse_with_references(path)?;
-        let cached = CachedConfig {
+        let cached = Arc::new(CachedConfig {
             local_paths,
-            bindings: bindings.into(),
+            bindings,
             deps: parsed.deps,
             has_terraform_block: parsed.has_terraform_block,
-        };
+        });
         self.cache.write().expect("parse cache poisoned").insert(key, cached.clone());
         Ok(cached)
     }
@@ -145,7 +144,7 @@ impl ParseCache {
     /// Returns cached result if available, otherwise parses and caches.
     pub fn get_or_parse(&self, path: &Utf8Path) -> Result<Vec<ExtractedDep>, ProcessError> {
         let config = self.get_or_parse_config(path)?;
-        Ok(config.deps)
+        Ok(config.deps.clone())
     }
 
     /// Get cache statistics (for debugging/logging)
@@ -255,7 +254,7 @@ pub fn process_project_with_deps(
     cache: &ParseCache,
     cascade: bool,
 ) -> Result<Project, ProcessError> {
-    process_project_with_deps_inner(project_dir, cache, cascade, None)
+    process_project_with_deps_inner(project_dir, cache, cascade, None, None)
 }
 
 /// Variant of [`process_project_with_deps`] that injects bound `values` from a
@@ -267,7 +266,7 @@ pub fn process_project_with_deps_with_values(
     cascade: bool,
     values: hcl::Value,
 ) -> Result<Project, ProcessError> {
-    process_project_with_deps_inner(project_dir, cache, cascade, Some(values))
+    process_project_with_deps_inner(project_dir, cache, cascade, Some(values), None)
 }
 
 /// Maps a shared module's on-disk location to the `.terragrunt-stack/` path a
@@ -304,8 +303,7 @@ pub fn process_synthetic_unit(
     cascade: bool,
     values: Option<hcl::Value>,
 ) -> Result<Project, ProcessError> {
-    let source_module = anchor.source_module.clone();
-    process_project_with_deps_inner_anchored(&source_module, cache, cascade, values, Some(anchor))
+    process_project_with_deps_inner(&anchor.source_module, cache, cascade, values, Some(anchor))
 }
 
 fn process_project_with_deps_inner(
@@ -313,73 +311,90 @@ fn process_project_with_deps_inner(
     cache: &ParseCache,
     cascade: bool,
     values: Option<hcl::Value>,
-) -> Result<Project, ProcessError> {
-    process_project_with_deps_inner_anchored(project_dir, cache, cascade, values, None)
-}
-
-fn process_project_with_deps_inner_anchored(
-    project_dir: &Utf8Path,
-    cache: &ParseCache,
-    cascade: bool,
-    values: Option<hcl::Value>,
     anchor: Option<&UnitAnchor>,
 ) -> Result<Project, ProcessError> {
-    use std::collections::HashSet;
+    let mut ctx = LoadContext::new(project_dir, cache);
+    ctx.values = values.as_ref();
+    ctx.anchor = anchor;
+    load_config_recursive(&project_dir.join("terragrunt.hcl"), &mut ctx)?;
 
-    let mut visited = HashSet::new();
-    let mut project_dependencies: Vec<String> = Vec::new();
-    let mut watch_files: Vec<Utf8PathBuf> = Vec::new();
-    let mut has_terraform_source = false; // Tracks if any terraform block found (with or without source)
+    // Walk the dependency graph once, after all includes have contributed their edges.
+    if cascade {
+        expand_dependencies(&mut ctx.project_dependencies, cache)?;
+    }
+    ctx.project_dependencies.sort();
+    ctx.project_dependencies.dedup();
+    ctx.watch_files.sort();
+    ctx.watch_files.dedup();
 
-    // Start recursive loading from the project's terragrunt.hcl
-    // Dependencies are resolved immediately with correct context during recursion
-    let terragrunt_file = project_dir.join("terragrunt.hcl");
-    let mut ctx = LoadContext {
-        project_dir,
-        visited: &mut visited,
-        cache,
-        project_dependencies: &mut project_dependencies,
-        watch_files: &mut watch_files,
-        has_terraform_source: &mut has_terraform_source,
-        cascade,
-        transitive: false,
-        values: values.as_ref(),
-        anchor,
-    };
-    load_config_recursive(&terragrunt_file, &mut ctx)?;
-
-    // Deduplicate
-    project_dependencies.sort();
-    project_dependencies.dedup();
-
-    watch_files.sort();
-    watch_files.dedup();
-
-    let reported_dir = anchor.map(|a| a.unit_dir.clone()).unwrap_or_else(|| project_dir.to_path_buf());
-
+    let dir = anchor.map_or(project_dir, |a| &a.unit_dir).to_owned();
     Ok(Project {
-        name: derive_project_name(&reported_dir),
-        dir: reported_dir,
-        project_dependencies,
-        watch_files,
-        has_terraform_source,
+        name: derive_project_name(&dir),
+        dir,
+        project_dependencies: ctx.project_dependencies,
+        watch_files: ctx.watch_files,
+        has_terraform_source: ctx.has_terraform_source,
     })
 }
 
-/// Context for collecting dependencies during recursive config loading.
 struct LoadContext<'a> {
     project_dir: &'a Utf8Path,
-    visited: &'a mut std::collections::HashSet<Utf8PathBuf>,
     cache: &'a ParseCache,
-    project_dependencies: &'a mut Vec<String>,
-    watch_files: &'a mut Vec<Utf8PathBuf>,
-    has_terraform_source: &'a mut bool,
-    cascade: bool,
+    visited: HashSet<Utf8PathBuf>,
+    project_dependencies: Vec<String>,
+    watch_files: Vec<Utf8PathBuf>,
+    has_terraform_source: bool,
     transitive: bool,
-    /// Bound `values` for the unit currently being processed.
     values: Option<&'a hcl::Value>,
-    /// Set when processing a stack unit that has not been generated on disk.
     anchor: Option<&'a UnitAnchor>,
+}
+
+impl<'a> LoadContext<'a> {
+    fn new(project_dir: &'a Utf8Path, cache: &'a ParseCache) -> Self {
+        Self {
+            project_dir,
+            cache,
+            visited: HashSet::new(),
+            project_dependencies: Vec::new(),
+            watch_files: Vec::new(),
+            has_terraform_source: false,
+            transitive: false,
+            values: None,
+            anchor: None,
+        }
+    }
+
+    fn resolver(&self, config_dir: Utf8PathBuf, project_dir: Utf8PathBuf) -> crate::resolver::ResolveContext {
+        let mut ctx = crate::resolver::ResolveContext::for_included_config(config_dir, project_dir);
+        ctx.values = self.values.cloned();
+        ctx.generated = self.cache.generated.is_some();
+        ctx.options.strict = true;
+        ctx
+    }
+}
+
+fn expand_dependencies(dependencies: &mut Vec<String>, cache: &ParseCache) -> Result<(), ProcessError> {
+    let mut visited = HashSet::new();
+    let mut next = 0;
+    while let Some(dep) = dependencies.get(next) {
+        next += 1;
+        let path = Utf8Path::new(dep);
+        let file = if dep.ends_with(".hcl") {
+            path.to_owned()
+        } else {
+            path.join("terragrunt.hcl")
+        };
+        if !file.exists() || !visited.insert(file.canonicalize_utf8().unwrap_or_else(|_| file.clone())) {
+            continue;
+        }
+
+        // A transitive project has its own bindings and watches. Only its edges propagate.
+        let mut ctx = LoadContext::new(file.parent().unwrap_or(path), cache);
+        ctx.transitive = true;
+        load_config_recursive(&file, &mut ctx)?;
+        dependencies.extend(ctx.project_dependencies);
+    }
+    Ok(())
 }
 
 fn unit_inputs(
@@ -423,19 +438,8 @@ fn unit_inputs(
     }
 }
 
-/// Recursively load a config file and collect its dependencies.
-///
-/// This function resolves dependencies immediately using the correct context:
-/// - Relative paths are resolved from the config file's directory (config_dir)
-/// - find_in_parent_folders uses the original project directory (project_dir)
-///
-/// This matches terragrunt's behavior where included configs use the project's
-/// context for parent folder lookups.
-///
-/// If cascade=true, also includes transitive dependencies (dependencies of dependencies).
 fn load_config_recursive(config_path: &Utf8Path, ctx: &mut LoadContext) -> Result<(), ProcessError> {
     use crate::parser::DependencyKind;
-    use crate::resolver::ResolveContext;
 
     if let Some(generated) = &ctx.cache.generated {
         generated.check(config_path)?;
@@ -444,63 +448,23 @@ fn load_config_recursive(config_path: &Utf8Path, ctx: &mut LoadContext) -> Resul
         }
     }
 
-    // Normalize path for consistent visited tracking
-    let normalized = config_path.canonicalize_utf8().unwrap_or_else(|_| config_path.to_path_buf());
-
-    // Check for circular reference (within this project's recursion)
-    if !ctx.visited.insert(normalized.clone()) {
-        // Already visited this file, skip to prevent infinite loop
+    let normalized = config_path.canonicalize_utf8().unwrap_or_else(|_| config_path.to_owned());
+    if !ctx.visited.insert(normalized) || !config_path.exists() {
         return Ok(());
     }
 
-    // Check if file exists
-    if !config_path.exists() {
-        // File doesn't exist - skip silently (might be optional)
-        return Ok(());
-    }
-
-    // Use cache instead of direct parsing
     let config = ctx.cache.get_or_parse_config(config_path)?;
+    ctx.has_terraform_source |= config.has_terraform_block;
+    let deps = &config.deps;
 
-    // If this config has a terraform block, mark the project as having one
-    if config.has_terraform_block {
-        *ctx.has_terraform_source = true;
-    }
-
-    let deps = config.deps;
-
-    // Create resolver context:
-    // - config_dir: the current file's directory (for relative path resolution)
-    // - project_dir: the original project directory (for find_in_parent_folders)
-    let config_dir = config_path.parent().unwrap_or(ctx.project_dir).to_path_buf();
-    let mut resolve_ctx = ResolveContext::for_included_config(config_dir.clone(), ctx.project_dir.to_path_buf());
-    if let Some(bound) = ctx.values {
-        resolve_ctx = resolve_ctx.with_values(bound.clone());
-    }
-
-    resolve_ctx.generated = ctx.cache.generated.is_some();
-    resolve_ctx.options.strict = true;
-    // Dependency targets are the one thing that must resolve from where the
-    // unit materializes rather than from where its config is read. Includes and
-    // file reads stay anchored to the module tree, the only place those files
-    // exist before `terragrunt stack generate` runs.
-    let (dep_dir, mut dep_resolve_ctx) = match ctx.anchor {
-        Some(anchor) => {
-            let dep_dir = anchor.remap(&config_dir);
-            let mut dep_ctx =
-                ResolveContext::for_included_config(dep_dir.clone(), anchor.remap(ctx.project_dir).to_path_buf());
-            if let Some(bound) = ctx.values {
-                dep_ctx = dep_ctx.with_values(bound.clone());
-            }
-            dep_ctx.generated = resolve_ctx.generated;
-            dep_ctx.options = resolve_ctx.options;
-            (dep_dir, Some(dep_ctx))
-        }
-        None => (config_dir.clone(), None),
-    };
+    // Includes live in the source tree. Dependency targets are relative to the
+    // materialized unit, even before Terragrunt has copied the source there.
+    let config_dir = config_path.parent().unwrap_or(ctx.project_dir);
+    let mut resolve_ctx = ctx.resolver(config_dir.to_owned(), ctx.project_dir.to_owned());
+    let mut dep_resolve_ctx = ctx.anchor.map(|a| ctx.resolver(a.remap(config_dir), a.remap(ctx.project_dir)));
     if deps.iter().any(|d| d.kind == DependencyKind::Project) {
         let dep_resolve_ctx = dep_resolve_ctx.as_mut().unwrap_or(&mut resolve_ctx);
-        dep_resolve_ctx.unit = Some(std::rc::Rc::new(unit_inputs(dep_resolve_ctx, &deps, ctx.cache)));
+        dep_resolve_ctx.unit = Some(std::rc::Rc::new(unit_inputs(dep_resolve_ctx, deps, ctx.cache)));
         if config.bindings.blocks().any(|b| b.identifier() == "locals") {
             let empty = hcl::Value::Object(hcl::Map::new());
             dep_resolve_ctx.locals =
@@ -512,20 +476,17 @@ fn load_config_recursive(config_path: &Utf8Path, ctx: &mut LoadContext) -> Resul
     }
     let dep_resolve_ctx = dep_resolve_ctx.as_ref().unwrap_or(&resolve_ctx);
 
-    ctx.cache.paths.config_watches(&config.local_paths, &resolve_ctx, ctx.watch_files);
+    if !ctx.transitive {
+        ctx.cache.paths.config_watches(&config.local_paths, &resolve_ctx, &mut ctx.watch_files);
+    }
 
     let disabled = crate::hcl_eval::disabled_dependencies(&config.bindings, dep_resolve_ctx);
     for dep in deps {
         match dep.kind {
             DependencyKind::Include | DependencyKind::ReadConfig => {
-                // Resolve the path
                 if let Some(resolved) = resolve_ctx.resolve(&dep.path) {
-                    // Add the config file itself as a watch file
-                    ctx.watch_files.push(resolved.clone());
-
-                    // Recursively load the referenced config
-                    // Pass the SAME project_dir to preserve find_in_parent_folders context
                     load_config_recursive(&resolved, ctx)?;
+                    ctx.watch_files.push(resolved);
                 }
             }
             DependencyKind::Project => {
@@ -541,19 +502,12 @@ fn load_config_recursive(config_path: &Utf8Path, ctx: &mut LoadContext) -> Resul
                     continue;
                 };
                 for resolved in paths {
-                    // Skip empty paths and paths that don't look like valid projects
-                    // (conditional deps often have "" as fallback)
-                    if resolved.as_str().is_empty() {
-                        continue;
-                    }
-
-                    // Skip if this resolves to the config directory itself (empty path resolution)
-                    if resolved == dep_dir {
-                        continue;
-                    }
-
-                    // Skip self-references (project depending on itself)
-                    if resolved == ctx.project_dir || ctx.anchor.is_some_and(|a| resolved == a.unit_dir) {
+                    // Empty fallback paths resolve to the config directory.
+                    if resolved.as_str().is_empty()
+                        || resolved == dep_resolve_ctx.config_dir
+                        || resolved == ctx.project_dir
+                        || resolved == dep_resolve_ctx.project_dir
+                    {
                         continue;
                     }
 
@@ -562,10 +516,6 @@ fn load_config_recursive(config_path: &Utf8Path, ctx: &mut LoadContext) -> Resul
                     }
                     ctx.project_dependencies.push(resolved.to_string());
 
-                    // Add the dependency's files to watch files so changes trigger this project
-                    // We watch both HCL and TF files because:
-                    // - HCL changes might alter dependencies/config
-                    // - TF changes might alter outputs that this project consumes
                     ctx.watch_files.push(resolved.join("**/*.hcl"));
                     ctx.watch_files.push(resolved.join("**/*.tf*"));
                 }
@@ -575,99 +525,18 @@ fn load_config_recursive(config_path: &Utf8Path, ctx: &mut LoadContext) -> Resul
                     if let Some(generated) = &ctx.cache.generated {
                         generated.check(&resolved)?;
                     }
-                    if let Some(root) = resolve_ctx.repo_root() {
-                        ctx.cache.paths.module_watches(&resolved, root, &config.local_paths, ctx.watch_files);
+                    if !ctx.transitive
+                        && let Some(root) = resolve_ctx.repo_root()
+                    {
+                        ctx.cache.paths.module_watches(&resolved, root, &config.local_paths, &mut ctx.watch_files);
                     }
                     ctx.watch_files.push(resolved);
                 }
             }
             DependencyKind::FileRead => {
-                // Resolve NOW with correct context
                 if let Some(resolved) = resolve_ctx.resolve(&dep.path) {
                     ctx.watch_files.push(resolved);
                 }
-            }
-        }
-    }
-
-    // After processing all direct dependencies, cascade if enabled
-    if ctx.cascade {
-        use std::collections::HashSet;
-        use std::collections::VecDeque;
-
-        // Track which dependencies we've already processed to prevent infinite loops
-        let mut processed = HashSet::new();
-
-        // Use a queue for iterative BFS instead of recursive cascading
-        let mut to_process: VecDeque<String> = ctx.project_dependencies.iter().cloned().collect();
-
-        while let Some(dep_path) = to_process.pop_front() {
-            // Parse the dependency's path to get its directory
-            let dep_dir = if dep_path.ends_with("terragrunt.hcl") {
-                Utf8PathBuf::from(dep_path.strip_suffix("/terragrunt.hcl").unwrap_or(&dep_path))
-            } else if dep_path.ends_with(".hcl") {
-                // Generic .hcl file, take parent directory
-                Utf8PathBuf::from(&dep_path).parent().unwrap_or(Utf8Path::new(&dep_path)).to_path_buf()
-            } else {
-                // Assume it's already a directory path
-                Utf8PathBuf::from(&dep_path)
-            };
-
-            // Recursively get this dependency's dependencies
-            let dep_hcl_path = if dep_path.ends_with(".hcl") {
-                Utf8PathBuf::from(&dep_path)
-            } else {
-                dep_dir.join("terragrunt.hcl")
-            };
-
-            // Normalize path to check if we've already processed this project
-            let normalized_dep_path = dep_hcl_path.canonicalize_utf8().unwrap_or_else(|_| dep_hcl_path.clone());
-
-            // Skip if we've already processed this dependency (prevents infinite loops)
-            if !processed.insert(normalized_dep_path.clone()) {
-                continue;
-            }
-
-            if dep_hcl_path.exists() {
-                // Use a new visited set for the dependency's subtree
-                let mut dep_visited = HashSet::new();
-                let mut dep_project_deps = Vec::new();
-                let mut dep_watch_files = Vec::new();
-                let mut dep_has_terraform = false;
-
-                // Load this dependency WITHOUT cascading (we'll handle cascading iteratively)
-                let mut dep_ctx = LoadContext {
-                    project_dir: &dep_dir,
-                    visited: &mut dep_visited,
-                    cache: ctx.cache,
-                    project_dependencies: &mut dep_project_deps,
-                    watch_files: &mut dep_watch_files,
-                    has_terraform_source: &mut dep_has_terraform,
-                    transitive: true,
-                    cascade: false, // Don't cascade recursively - we handle it iteratively here
-                    // Bound `values` apply only to the synthetic unit itself, not
-                    // to its transitive dependencies.
-                    values: None,
-                    // Transitive dependencies are real on-disk projects, so they
-                    // resolve from their own location.
-                    anchor: None,
-                };
-                load_config_recursive(&dep_hcl_path, &mut dep_ctx)?;
-
-                // Add transitive dependencies to both our list and the queue for further processing
-                for transitive_dep in dep_project_deps {
-                    if !ctx.project_dependencies.contains(&transitive_dep) {
-                        ctx.project_dependencies.push(transitive_dep.clone());
-                        to_process.push_back(transitive_dep);
-                    }
-                }
-
-                // NOTE: watch_files are intentionally NOT cascaded. A unit's
-                // watch_files describes only its own sources. Change-propagation
-                // across the DAG is handled in `crate::changes` via dep edges,
-                // not by inheriting a transitive watch list (which inflated lists
-                // with shared includes and over-flagged units as changed).
-                let _ = dep_watch_files;
             }
         }
     }
