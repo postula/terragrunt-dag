@@ -7,7 +7,7 @@ use std::sync::RwLock;
 use camino::{Utf8Path, Utf8PathBuf};
 use hcl::Value;
 use hcl::edit::expr::{Expression, FuncCall};
-use hcl::edit::structure::{Block, Body};
+use hcl::edit::structure::Block;
 use hcl::edit::visit::{self, Visit};
 use hcl::eval::{Context, Evaluate};
 
@@ -309,7 +309,7 @@ impl PathCache {
                 let Ok(text) = std::fs::read_to_string(&file) else {
                     continue;
                 };
-                let Ok(body) = text.parse::<Body>() else {
+                let Ok(body) = crate::parser_compat::parse(&text) else {
                     eprintln!("Warning: could not parse {} for local file references", file.display());
                     continue;
                 };

@@ -298,6 +298,9 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
             report.missing_child_stack,
             report.recursion_depth_exceeded,
         );
+        if matches!(cli.format, Format::Gha) && report.source_path_failures > 0 {
+            return Err("Cannot build a matrix with incomplete stack declarations".into());
+        }
         if cli.strict || for_plans {
             return Err(format!(
                 "{} soft eval failure(s) under --strict (use without --strict to continue)",

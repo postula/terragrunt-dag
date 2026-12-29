@@ -10,6 +10,7 @@ pub mod hcl_eval;
 mod local_paths;
 pub mod output;
 pub mod parser;
+mod parser_compat;
 pub mod processor;
 pub mod project;
 pub mod resolver;

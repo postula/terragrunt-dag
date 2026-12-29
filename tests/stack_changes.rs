@@ -877,3 +877,30 @@ fn computed_dependency_lists_and_interpolated_relative_paths_preserve_order() {
     repo.write("modules/app/terragrunt.hcl", "dependencies {\n paths = unsupported(values.links)\n}");
     assert!(!repo.run(&["--strict"]).status.success());
 }
+
+#[test]
+fn duplicate_object_keys_keep_the_last_value_and_dependencies() {
+    let repo =
+        Repo::new(&ROOT.replace(
+            "size = 1",
+            r#"size = { groups = { "key" = 2, "key" = 3 }, limit = 0, limit = 4, limit = 1 }.limit"#,
+        ));
+    repo.write("live/terragrunt.stack.hcl", ROOT);
+    repo.commit();
+    repo.check(&[COMPARE, "--strict"], &[]);
+    repo.git(&["branch", "-f", "base"]);
+    repo.write("live/terragrunt.stack.hcl", &ROOT.replace("size = 1", "size = { limit = 1, limit = 2 }.limit"));
+    repo.commit();
+    repo.check(&[COMPARE, "--strict"], &["app", "store"]);
+}
+
+#[test]
+fn malformed_stack_cannot_emit_a_flat_matrix_or_strict_graph() {
+    let repo = Repo::new("locals {\n size = 1\n size = 2\n}");
+    repo.write("live/.terragrunt-stack/app/terragrunt.hcl", "terraform {\n source = \".\"\n}");
+    for flags in [&[][..], &["--strict"], &[COMPARE]] {
+        let output = repo.run(flags);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+}
