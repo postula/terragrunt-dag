@@ -104,7 +104,7 @@ pub(crate) fn parse_with_references(
     path: &camino::Utf8Path,
 ) -> Result<(TerragruntConfig, Vec<crate::local_paths::Reference>), ParseError> {
     let content = std::fs::read_to_string(path)?;
-    let body: hcl::Body = hcl::from_str(&content).map_err(|e| ParseError::HclError(e.to_string()))?;
+    let body: hcl::Body = crate::parser_compat::parse(&content)?.into();
 
     let mut config = TerragruntConfig::default();
 

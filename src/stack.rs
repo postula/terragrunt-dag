@@ -146,7 +146,7 @@ fn parse_stack_file_cached(path: &Utf8Path, cache: &ParseCache) -> Result<Parsed
 /// Parse a `terragrunt.stack.hcl` file and extract its unit declarations.
 pub fn parse_stack_file(path: &Utf8Path) -> Result<ParsedStack, ParseError> {
     let content = std::fs::read_to_string(path)?;
-    let body: hcl::Body = hcl::from_str(&content).map_err(|e| ParseError::HclError(e.to_string()))?;
+    let body: hcl::Body = crate::parser_compat::parse(&content)?.into();
 
     let mut units = Vec::new();
     for block in body.blocks() {
@@ -325,6 +325,7 @@ fn expand_stack_file(
             if let Some(snapshot) = &mut state.snapshot {
                 snapshot.incomplete = true;
             }
+            state.eval_report.borrow_mut().source_path_failures += 1;
             eprintln!("Warning: failed to parse stack file {}: {}", stack_file, e);
             state.visited.remove(&canonical_stack_file);
             state.ancestry.pop();
@@ -332,9 +333,11 @@ fn expand_stack_file(
         }
     };
 
+    if parsed.body.blocks().filter(|b| matches!(b.identifier(), "unit" | "stack")).count() != parsed.units.len() {
+        state.eval_report.borrow_mut().source_path_failures += 1;
+    }
     if let Some(snapshot) = &mut state.snapshot {
         let mut declarations = parsed.body.blocks().filter(|b| matches!(b.identifier(), "unit" | "stack"));
-        snapshot.incomplete |= declarations.clone().count() != parsed.units.len();
         // Keep the conservative selection for settings the evaluator does not model.
         snapshot.failed |= declarations.any(|block| {
             block.body().blocks().next().is_some()

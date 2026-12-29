@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use camino::Utf8Path;
 use hcl::Value;
 use hcl::edit::expr::{Expression, FuncCall, TraversalOperator};
-use hcl::edit::structure::{Block, Body};
+use hcl::edit::structure::Block;
 use hcl::edit::visit::{self, Visit};
 
 use crate::parser::{PathExpr, extract_path_expr};
@@ -135,7 +135,7 @@ fn paths(dir: &Utf8Path, source: &Utf8Path) -> Option<HashSet<Vec<String>>> {
         if !seen.insert(file.clone()) {
             continue;
         }
-        let body = std::fs::read_to_string(&file).ok()?.parse::<Body>().ok()?;
+        let body = crate::parser_compat::parse(&std::fs::read_to_string(&file).ok()?).ok()?;
         reads.visit_body(&body);
         if reads.whole {
             return None;
