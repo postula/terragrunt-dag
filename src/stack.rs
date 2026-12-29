@@ -11,6 +11,7 @@
 //!    `.terragrunt-stack/` hasn't been generated on disk yet.
 
 pub mod compare;
+pub(crate) mod generated;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -217,6 +218,11 @@ fn expand_inner(
     let mut state = ExpandState::new(snapshot);
 
     for stack_file in stack_files {
+        // Generated copies are reached through their source declarations. Expanding
+        // them again as roots would lose both the parent binding and source identity.
+        if cache.generated.is_some() && stack_file.components().any(|c| c.as_str() == ".terragrunt-stack") {
+            continue;
+        }
         expand_stack_file(stack_file, None, None, 0, &opts, cache, &mut state);
     }
 
@@ -226,6 +232,13 @@ fn expand_inner(
         .into_iter()
         .filter(|dir| {
             let canonical = dir.canonicalize_utf8().unwrap_or_else(|_| dir.clone());
+            if cache.generated.is_some()
+                && dir.components().any(|c| c.as_str() == ".terragrunt-stack")
+                && !state.excluded_unit_dirs.contains(&canonical)
+            {
+                state.eval_report.borrow_mut().source_path_failures += 1;
+                return false;
+            }
             !state.excluded_sources.contains(&canonical) && !state.excluded_unit_dirs.contains(&canonical)
         })
         .collect();
@@ -302,6 +315,12 @@ fn expand_stack_file(
     cache: &ParseCache,
     state: &mut ExpandState<'_>,
 ) {
+    if let Some(generated) = &cache.generated
+        && (generated.check(stack_file).is_err() || !stack_file.is_file())
+    {
+        state.eval_report.borrow_mut().source_path_failures += 1;
+        return;
+    }
     // Cycle guard: if we are already mid-expansion of this stack file on the
     // current call chain, skip it. Also serves as the dedup point when both
     // discovery and recursion surface the same stack file.
@@ -359,6 +378,7 @@ fn expand_stack_file(
     // ancestry; recursive expansions are given parent values explicitly.
     let outer_values_for_stack = match inherited_values {
         Some(v) => v,
+        None if cache.generated.is_some() => empty_object(),
         None => fold_frames(
             &collect_stack_frames(&stack_dir),
             *opts,
@@ -379,15 +399,35 @@ fn expand_stack_file(
         Rc::clone(&state.file_io_seen),
         Some(stack_file.to_path_buf()),
     );
-    resolve_ctx.comparing = state.snapshot.is_some();
+    // In generated mode only source resolution needs locals. A stub in an
+    // unrelated local must neither replace generated data nor invalidate it.
+    if cache.generated.is_some() {
+        resolve_ctx.generated = true;
+        resolve_ctx.eval_report = None;
+        resolve_ctx.options.strict = true;
+    } else {
+        resolve_ctx.comparing = state.snapshot.is_some();
+    }
     let stack_locals = evaluate_locals(&parsed.body, &outer_values_for_stack, &resolve_ctx).unwrap_or_else(|_| {
         state.eval_report.borrow_mut().values_failures += 1;
         empty_object()
     });
 
+    resolve_ctx.eval_report = Some(Rc::clone(&state.eval_report));
     let resolve_ctx = resolve_ctx.with_values(outer_values_for_stack.clone()).with_locals(stack_locals.clone());
 
     for unit in &parsed.units {
+        let relative = Utf8Path::new(&unit.path);
+        if unit.path.chars().any(char::is_control)
+            || relative.file_name().is_none()
+            || relative.components().any(|part| {
+                !matches!(part, camino::Utf8Component::Normal(_) | camino::Utf8Component::CurDir)
+                    || part.as_str().eq_ignore_ascii_case(".git")
+            })
+        {
+            state.eval_report.borrow_mut().source_path_failures += 1;
+            continue;
+        }
         // Catch literal remote sources before path-join collapses `git::ssh://`
         // into `git::ssh:/`, which would defeat the post-resolve check below.
         if let PathExpr::Literal(s) = &unit.source
@@ -396,7 +436,7 @@ fn expand_stack_file(
             if let Some(snapshot) = &mut state.snapshot {
                 snapshot.incomplete = true;
             }
-            if unit.kind == BlockKind::Stack {
+            if unit.kind == BlockKind::Stack || cache.generated.is_some() {
                 state.eval_report.borrow_mut().remote_sources_skipped += 1;
             }
             continue;
@@ -413,13 +453,19 @@ fn expand_stack_file(
         }
 
         let resolved_source = resolved_sources.into_iter().next().expect("non-empty");
+        if let Some(generated) = &cache.generated
+            && (generated.check(&resolved_source).is_err() || !resolved_source.is_dir())
+        {
+            state.eval_report.borrow_mut().source_path_failures += 1;
+            continue;
+        }
         let canonical_source = resolved_source.canonicalize_utf8().unwrap_or(resolved_source.clone());
 
         if crate::parser::is_remote_path(&canonical_source) {
             if let Some(snapshot) = &mut state.snapshot {
                 snapshot.incomplete = true;
             }
-            if unit.kind == BlockKind::Stack {
+            if unit.kind == BlockKind::Stack || cache.generated.is_some() {
                 state.eval_report.borrow_mut().remote_sources_skipped += 1;
             }
             continue;
@@ -428,12 +474,32 @@ fn expand_stack_file(
         state.excluded_sources.insert(canonical_source.clone());
 
         let unit_dir = materialized_base.unwrap_or(&stack_dir).join(".terragrunt-stack").join(&unit.path);
+        if let Some(generated) = &cache.generated {
+            let config = unit_dir.join(match unit.kind {
+                BlockKind::Unit => "terragrunt.hcl",
+                BlockKind::Stack => "terragrunt.stack.hcl",
+            });
+            if generated.check(&config).is_err() || !config.is_file() || state.excluded_unit_dirs.contains(&unit_dir) {
+                eprintln!("Warning: unsafe, duplicate or missing generated directory for {}", unit.path);
+                state.eval_report.borrow_mut().source_path_failures += 1;
+                continue;
+            }
+        }
         let canonical_unit_dir = unit_dir.canonicalize_utf8().unwrap_or_else(|_| unit_dir.clone());
         state.excluded_unit_dirs.insert(canonical_unit_dir.clone());
 
         // Bound values either come from the on-disk parent stack chain (top-level)
         // or from the inherited values already supplied to this call (recursion).
-        let bound_values = if inherited_values_for_unit_is_inline(depth) && !resolve_ctx.comparing {
+        let bound_values = if let Some(generated) = &cache.generated {
+            match generated.read(&unit_dir, unit.values_expr.is_some()) {
+                Ok(values) => Some(values),
+                Err(err) => {
+                    eprintln!("Warning: cannot bind generated values for {}: {err}", unit.path);
+                    state.eval_report.borrow_mut().values_failures += 1;
+                    continue;
+                }
+            }
+        } else if inherited_values_for_unit_is_inline(depth) && !resolve_ctx.comparing {
             fold_frames(
                 &collect_stack_frames(&unit_dir),
                 *opts,
@@ -471,11 +537,7 @@ fn expand_stack_file(
             let child_stack_file = canonical_source.join("terragrunt.stack.hcl");
             let recurse_outcome = try_recurse_into_child_stack(
                 &child_stack_file,
-                unit,
-                &outer_values_for_stack,
-                &stack_locals,
-                stack_file,
-                &resolve_ctx,
+                bound_values.clone().unwrap_or_else(|| outer_values_for_stack.clone()),
                 &unit_dir,
                 depth,
                 opts,
@@ -506,6 +568,7 @@ fn expand_stack_file(
             cache,
             bound_values.as_ref(),
             state.snapshot.as_deref_mut(),
+            &state.eval_report,
         );
         if let Some(snapshot) = &mut state.snapshot {
             snapshot.record(&unit_dir, canonical_source, bound_values);
@@ -535,14 +598,9 @@ enum RecurseOutcome {
     Skipped,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn try_recurse_into_child_stack(
     child_stack_file: &Utf8Path,
-    parent_unit: &StackUnit,
-    outer_values: &hcl::Value,
-    parent_locals: &hcl::Value,
-    parent_stack_file: &Utf8Path,
-    parent_resolve_ctx: &ResolveContext,
+    evaluated_values: hcl::Value,
     parent_unit_dir: &Utf8Path,
     depth: usize,
     opts: &ResolveOptions,
@@ -554,6 +612,12 @@ fn try_recurse_into_child_stack(
         return RecurseOutcome::Skipped;
     }
 
+    if let Some(generated) = &cache.generated
+        && generated.check(child_stack_file).is_err()
+    {
+        state.eval_report.borrow_mut().source_path_failures += 1;
+        return RecurseOutcome::Skipped;
+    }
     let canonical_child = child_stack_file.canonicalize_utf8().unwrap_or_else(|_| child_stack_file.to_path_buf());
     if state.visited.contains(&canonical_child) {
         state.eval_report.borrow_mut().cycle_skipped += 1;
@@ -564,13 +628,6 @@ fn try_recurse_into_child_stack(
         state.eval_report.borrow_mut().recursion_depth_exceeded += 1;
         return RecurseOutcome::Skipped;
     }
-
-    // Evaluate the parent's own `values = {...}` so the child sees them as
-    // `values.X`. When the parent has no values expression, fall back to the
-    // outer values currently in scope.
-    let evaluated_values =
-        evaluate_unit_values(parent_unit, outer_values, parent_locals, parent_stack_file, parent_resolve_ctx)
-            .unwrap_or_else(|| outer_values.clone());
 
     let leaves_before = state.synthetic_projects.len();
     expand_stack_file(&canonical_child, Some(evaluated_values), Some(parent_unit_dir), depth + 1, opts, cache, state);
@@ -593,6 +650,7 @@ fn build_synthetic_project(
     cache: &ParseCache,
     bound_values: Option<&hcl::Value>,
     snapshot: Option<&mut compare::Snapshot>,
+    report: &RefCell<EvalReport>,
 ) -> Project {
     let unit_hcl = unit_dir.join("terragrunt.hcl");
 
@@ -656,6 +714,7 @@ fn build_synthetic_project(
             project
         }
         Err(e) => {
+            report.borrow_mut().source_path_failures += 1;
             if let Some(snapshot) = snapshot {
                 snapshot.failed = true;
             }

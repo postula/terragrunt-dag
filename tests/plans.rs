@@ -256,3 +256,19 @@ fn changed_dependencies_and_partial_discovery_fail_before_claim() {
     fs::write(&config, "terraform {").unwrap();
     fixture.rejected(&mut fixture.apply(&digest));
 }
+
+#[test]
+fn malformed_stack_or_unresolved_dependency_cannot_be_sealed_or_claimed() {
+    let fixture = Fixture::new();
+    let digest = fixture.seal();
+    let stack = fixture.dir.join("root/terragrunt.stack.hcl");
+    fs::write(&stack, "unit {").unwrap();
+    fixture.rejected(&mut fixture.apply(&digest));
+    fs::remove_file(stack).unwrap();
+    fs::write(fixture.dir.join("root/d/terragrunt.hcl"), "terraform {}\ndependencies {\n paths = unknown(values)\n}")
+        .unwrap();
+    fixture.rejected(&mut fixture.apply(&digest));
+    fs::remove_file(fixture.dir.join("bundle/manifest.json")).unwrap();
+    fixture.rejected(fixture.command("seal-plans").args(["--ttl-seconds", "600"]));
+    assert!(!fixture.dir.join("bundle/manifest.json").exists());
+}
