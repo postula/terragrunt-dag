@@ -47,7 +47,10 @@ impl Repo {
         repo.git(&["init", "-q", "--initial-branch=fixture"]);
         repo.write("live/terragrunt.stack.hcl", root);
         repo.write("stacks/group/terragrunt.stack.hcl", CHILD);
-        repo.write("modules/app/terragrunt.hcl", "dependency \"store\" {\n config_path = \"../store\"\n}\n");
+        repo.write(
+            "modules/app/terragrunt.hcl",
+            "dependency \"store\" {\n config_path = \"../store\"\n}\ninputs = { region = values.region }\n",
+        );
         repo.write("modules/other/terragrunt.hcl", "include {\n path = \"${get_repo_root()}/common.hcl\"\n}\n");
         repo.write("modules/store/main.tf", "");
         repo.write("common.hcl", "");
@@ -235,4 +238,161 @@ fn unmodeled_settings_cannot_silently_hide_changes() {
     repo.write("live/terragrunt.stack.hcl", &ROOT.replace("  source =", "  extra_setting = true\n  source ="));
     repo.commit();
     assert!(repo.check(&[COMPARE], ALL).contains("treating all units as changed"));
+}
+
+fn shared_map(store: &str, app: &str, other: &str, common: &str) -> Repo {
+    let repo = Repo::new(ROOT);
+    let child = ["store", "app", "other"]
+        .map(|name| {
+            format!(
+                r#"
+unit "{name}" {{
+  path = "{name}"
+  source = "../../modules/{name}"
+  values = {{
+    services = {{
+      store = {{ size = values.size, logs = false }}
+      app = {{ size = 1 }}
+    }}
+    region = values.region
+  }}
+}}
+"#
+            )
+        })
+        .join("");
+    repo.write("stacks/group/terragrunt.stack.hcl", &child);
+    for (name, body) in [("store", store), ("app", app), ("other", other)] {
+        repo.write(&format!("modules/{name}/terragrunt.hcl"), body);
+    }
+    repo.write("common.hcl", common);
+    repo.commit();
+    repo.git(&["branch", "-f", "base"]);
+    repo.write("live/terragrunt.stack.hcl", &ROOT.replace("size = 1", "size = 2"));
+    repo.commit();
+    repo
+}
+
+#[test]
+fn shared_map_only_selects_readers_and_their_dependents() {
+    let repo = shared_map(
+        r#"inputs = { size = values["services"].store["size"] }"#,
+        r#"dependency "store" {
+  config_path = "../store"
+}
+inputs = { size = values.services.app.size }"#,
+        r#"inputs = { enabled = values.services.store.logs }"#,
+        "",
+    );
+    repo.check(&[], ALL);
+    repo.check(&[COMPARE, DIRECT], &["store"]);
+    repo.check(&[COMPARE], &["app", "store"]);
+    repo.write("modules/other/main.tf", "# source edit");
+    repo.commit();
+    repo.check(&[COMPARE, DIRECT], &["other", "store"]);
+}
+
+#[test]
+fn includes_templates_and_literal_lookup_defaults_contribute_reads() {
+    let repo = shared_map(
+        r#"include "common" {
+  path = find_in_parent_folders("common.hcl")
+}"#,
+        r#"inputs = { n = lookup(values.services, "app", values.services.store.size) }"#,
+        r#"inputs = { n = lookup(values.services.store, "logs", false), region = lookup(values, "region", null) }"#,
+        r#"generate "example" {
+  contents = <<EOF
+%{ if values.services.store.size > 1 }large%{ endif }
+EOF
+}"#,
+    );
+    repo.check(&[COMPARE, DIRECT], &["app", "store"]);
+}
+
+#[test]
+fn read_configs_are_followed_and_unresolved_references_stay_broad() {
+    let repo = shared_map(
+        r#"locals {
+  data = read_terragrunt_config("${get_repo_root()}/common.hcl")
+}"#,
+        r#"include "unknown" {
+  path = local.unknown
+}"#,
+        r#"locals {
+  forwarded = read_terragrunt_config("terragrunt.values.hcl")
+}"#,
+        r#"inputs = { region = values.region }"#,
+    );
+    repo.check(&[COMPARE, DIRECT], &["app", "other"]);
+}
+
+#[test]
+fn dynamic_keys_and_whole_object_exports_remain_conservative() {
+    let repo = shared_map(
+        "inputs = values",
+        "inputs = { n = values.services[local.name].size }",
+        r#"generate "all" {
+  contents = "${jsonencode(values)}"
+}"#,
+        "",
+    );
+    repo.check(&[COMPARE, DIRECT], ALL);
+}
+
+#[test]
+fn adding_a_previously_missing_key_is_distinct_from_null() {
+    let repo = shared_map(
+        "inputs = { n = try(values.services.store.new, null) }",
+        "inputs = { region = values.region }",
+        "# values.services.store.size in a comment\ninputs = { constant = \"values.services.store.size\" }",
+        "",
+    );
+    repo.check(&[COMPARE], &[]);
+    let path = "stacks/group/terragrunt.stack.hcl";
+    let child = fs::read_to_string(repo.0.path().join(path)).unwrap();
+    repo.write(path, &child.replace("logs = false", "logs = false, new = null"));
+    repo.commit();
+    repo.check(&[COMPARE], &["store"]);
+}
+
+#[test]
+fn shared_include_exporting_the_generated_values_file_keeps_every_recipient() {
+    let include = r#"include "common" {
+  path = find_in_parent_folders("common.hcl")
+}
+inputs = { region = values.region }"#;
+    let repo = shared_map(
+        include,
+        include,
+        include,
+        r#"locals {
+  all = read_terragrunt_config("terragrunt.values.hcl")
+}
+generate "settings" {
+  contents = jsonencode(local.all)
+}"#,
+    );
+    repo.check(&[COMPARE, DIRECT], ALL);
+}
+
+#[test]
+fn subtree_reads_splats_and_opaque_reads_do_not_hide_changes() {
+    let repo = shared_map(
+        "inputs = values.services.store",
+        "inputs = { services = values.services[*] }",
+        r#"inputs = { raw = file("terragrunt.values.hcl") }"#,
+        "",
+    );
+    repo.check(&[COMPARE, DIRECT], ALL);
+}
+
+#[test]
+fn all_branches_and_nested_expressions_count_as_reads() {
+    let repo = shared_map(
+        "inputs = { n = false ? values.services.store.size : 0 }",
+        r#"inputs = { sizes = [for i in [1] : "${i}=${values.services.store.size}"] }"#,
+        r#"inputs = { (tostring(values.services.store.size)) = true }"#,
+        "",
+    );
+    repo.check(&[COMPARE, DIRECT], ALL);
 }

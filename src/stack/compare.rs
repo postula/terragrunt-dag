@@ -1,5 +1,7 @@
 //! Compare synthetic units with their inputs at the Git merge base.
 
+mod reads;
+
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Error};
 use std::path::PathBuf;
@@ -115,7 +117,9 @@ fn compare(root: &Utf8Path, base_ref: &str, head: Snapshot, options: ResolveOpti
             if let Some(value) = &mut old_values {
                 relocate(value, &tree, &repo);
             }
-            if source == repo.join(old_source.strip_prefix(&tree).map_err(Error::other)?) && values == old_values {
+            if source == repo.join(old_source.strip_prefix(&tree).map_err(Error::other)?)
+                && reads::unchanged(&key, &old_source, &old_values, &dir, &source, &values)
+            {
                 continue;
             }
         }
