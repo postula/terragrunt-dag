@@ -33,7 +33,7 @@ struct Cli {
 
     /// Output format
     #[arg(short, long, default_value = "json", value_enum, global = true)]
-    format: Format,
+    format: OutputFormat,
 
     /// Verbose output (debug info to stderr)
     #[arg(short, long, global = true)]
@@ -155,30 +155,23 @@ enum Commands {
     },
 }
 
-#[derive(Clone, ValueEnum)]
-enum Format {
-    Json,
-    Yaml,
-    Atlantis,
-    Digger,
-    Gha,
-}
+impl Cli {
+    fn generated(&self) -> bool {
+        self.generated_values || self.generated_base.is_some()
+    }
 
-impl From<Format> for OutputFormat {
-    fn from(f: Format) -> Self {
-        match f {
-            Format::Json => OutputFormat::Json,
-            Format::Yaml => OutputFormat::Yaml,
-            Format::Atlantis => OutputFormat::Atlantis,
-            Format::Digger => OutputFormat::Digger,
-            Format::Gha => OutputFormat::Gha,
-        }
+    fn saved_plans(&self) -> bool {
+        matches!(self.command, Some(Commands::SealPlans { .. } | Commands::ApplyPlans { .. }))
+    }
+
+    fn strict_graph(&self) -> bool {
+        self.strict || self.generated() || self.saved_plans()
     }
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if cli.compare_stack_values && (cli.command.is_some() || !matches!(cli.format, Format::Gha)) {
+    if cli.compare_stack_values && (cli.command.is_some() || cli.format != OutputFormat::Gha) {
         eprintln!("Error: --compare-stack-values requires --format gha without a subcommand");
         return ExitCode::FAILURE;
     }
@@ -236,8 +229,7 @@ fn report_projects(discovered: &DiscoveredProjects) {
 }
 
 fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::error::Error>> {
-    let for_plans = matches!(cli.command, Some(Commands::SealPlans { .. } | Commands::ApplyPlans { .. }));
-    if for_plans && (cli.base_ref.is_some() || cli.gha_filter_unchanged) {
+    if cli.saved_plans() && (cli.base_ref.is_some() || cli.gha_filter_unchanged) {
         return Err("Saved plans select units with the scan root and --filter, not GHA change detection".into());
     }
     let root = cli.root.clone().ok_or("Root directory is required")?;
@@ -262,7 +254,7 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
         );
     }
 
-    let generated = cli.generated_values || cli.generated_base.is_some();
+    let generated = cli.generated();
     if cli.compare_stack_values && generated && cli.generated_base.is_none() {
         return Err("--compare-stack-values with --generated-values requires --generated-base".into());
     }
@@ -272,7 +264,7 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
         ParseCache::new()
     };
     let options = terragrunt_dag::resolver::ResolveOptions {
-        strict: cli.strict || for_plans || generated,
+        strict: cli.strict_graph(),
         ..Default::default()
     };
     let (expanded, mut changed_files, changed_units) = if cli.compare_stack_values {
@@ -289,7 +281,7 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
         }
     } else {
         let changed = match (&cli.command, &cli.format, &cli.base_ref) {
-            (None, Format::Gha, Some(base_ref)) => {
+            (None, OutputFormat::Gha, Some(base_ref)) => {
                 let paths = match changes::diff_against(base_ref, root.as_std_path()) {
                     Ok(paths) => paths,
                     Err(err) if generated => return Err(err.into()),
@@ -324,13 +316,13 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
             report.missing_child_stack,
             report.recursion_depth_exceeded,
         );
-        if matches!(cli.format, Format::Gha) && report.source_path_failures > 0 {
+        if cli.format == OutputFormat::Gha && report.source_path_failures > 0 {
             return Err("Cannot build a matrix with incomplete stack declarations".into());
         }
         if generated {
             return Err("Cannot use incomplete generated values or stack declarations".into());
         }
-        if cli.strict || for_plans {
+        if options.strict {
             return Err(format!(
                 "{} soft eval failure(s) under --strict (use without --strict to continue)",
                 report.total()
@@ -433,20 +425,12 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let discovered = discover_and_process(&cli)?;
-    let format: OutputFormat = cli.format.clone().into();
 
     if cli.verbose {
         report_projects(&discovered);
     }
 
-    if discovered.projects.is_empty() {
-        let config = build_output_config(&cli, &discovered.root, format, discovered.changed_files)?;
-        let output = generate_output(&[], format, &config)?;
-        println!("{}", output);
-        return Ok(());
-    }
-
-    let strict = cli.strict || cli.generated_values || cli.generated_base.is_some();
+    let strict = cli.strict_graph();
     // Cycle detection
     let edges = build_edges_from_projects(&discovered.projects);
     let cycle_result = detect_cycles(&edges);
@@ -497,55 +481,38 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Generate output
-    let config = build_output_config(&cli, &discovered.root, format, discovered.changed_files)?;
+    let config = build_output_config(&cli, &discovered.root, discovered.changed_files)?;
     let output = if cli.compare_stack_values {
         terragrunt_dag::output::generate_gha(&discovered.projects, &config, &discovered.changed_units)?
     } else {
-        generate_output(&discovered.projects, format, &config)?
+        generate_output(&discovered.projects, cli.format, &config)?
     };
     println!("{}", output);
 
     Ok(())
 }
 
-fn format_label(format: OutputFormat) -> &'static str {
-    match format {
-        OutputFormat::Json => "json",
-        OutputFormat::Yaml => "yaml",
-        OutputFormat::Atlantis => "atlantis",
-        OutputFormat::Digger => "digger",
-        OutputFormat::Gha => "gha",
-    }
-}
-
 fn build_output_config(
     cli: &Cli,
     root: &Utf8PathBuf,
-    format: OutputFormat,
     changed_files: Option<HashSet<PathBuf>>,
 ) -> Result<OutputConfig, Box<dyn std::error::Error>> {
-    if format != OutputFormat::Gha {
-        let format_name = format_label(format);
-        if cli.base_ref.is_some() {
-            eprintln!("Warning: --base-ref is ignored for --format {} (only used by --format gha)", format_name);
-        }
-        if cli.gha_filter_unchanged {
-            eprintln!(
-                "Warning: --gha-filter-unchanged is ignored for --format {} (only used by --format gha)",
-                format_name
-            );
-        }
-        if cli.max_layers.is_some() {
-            eprintln!("Warning: --max-layers is ignored for --format {} (only used by --format gha)", format_name);
-        }
-        if cli.max_units_per_layer != terragrunt_dag::output::DEFAULT_MAX_UNITS_PER_LAYER {
-            eprintln!(
-                "Warning: --max-units-per-layer is ignored for --format {} (only used by --format gha)",
-                format_name
-            );
-        }
-        if cli.units_per_job != 1 {
-            eprintln!("Warning: --units-per-job is ignored for --format {} (only used by --format gha)", format_name);
+    if cli.format != OutputFormat::Gha
+        && let Some(format) = cli.format.to_possible_value()
+    {
+        for (flag, used) in [
+            ("base-ref", cli.base_ref.is_some()),
+            ("gha-filter-unchanged", cli.gha_filter_unchanged),
+            ("max-layers", cli.max_layers.is_some()),
+            ("max-units-per-layer", cli.max_units_per_layer != terragrunt_dag::output::DEFAULT_MAX_UNITS_PER_LAYER),
+            ("units-per-job", cli.units_per_job != 1),
+        ] {
+            if used {
+                eprintln!(
+                    "Warning: --{flag} is ignored for --format {} (only used by --format gha)",
+                    format.get_name()
+                );
+            }
         }
     }
 

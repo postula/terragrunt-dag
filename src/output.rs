@@ -270,7 +270,7 @@ impl Output {
 }
 
 /// Output format options
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, clap::ValueEnum)]
 pub enum OutputFormat {
     Json,
     Yaml,
