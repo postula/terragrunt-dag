@@ -146,6 +146,25 @@ fn partial_failure_blocks_dependents_preserves_logs_and_consumes_approval() {
 }
 
 #[test]
+fn report_consumes_the_claim_journal_without_private_logs() {
+    let fixture = Fixture::new();
+    let digest = fixture.seal();
+    let output = fixture.apply(&digest).env("FAIL", "b").output().unwrap();
+    assert!(!output.status.success());
+    let journal = fs::File::open(fixture.dir.join(format!("claims/{digest}.jsonl"))).unwrap();
+    let rendered = Command::new(env!("CARGO_BIN_EXE_terragrunt-dag"))
+        .args(["report", "--journal", "--expected", "4"])
+        .stdin(journal)
+        .output()
+        .unwrap();
+    assert!(rendered.status.success(), "{rendered:?}");
+    let report: Value = serde_json::from_slice(&rendered.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert!(report["summary"].as_str().unwrap().contains("2 applied · 1 failed · 0 interrupted · 1 blocked"));
+    assert!(!report.to_string().contains("private"));
+}
+
+#[test]
 fn verify_every_unit_before_claim_even_if_only_the_last_was_modified() {
     let fixture = Fixture::new();
     let digest = fixture.seal();
