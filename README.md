@@ -113,6 +113,9 @@ jobs:
 
 ### Watching local files and directories
 
+Try the [runnable local paths example](examples/local-paths/README.md) to see
+which units a chart, policy or directory edit selects.
+
 Scanning `live/` also picks up paths to other parts of the same Git repository.
 For example, a unit sourcing `modules/web` can reference both a local Helm chart
 and a policy file in its Terraform configuration.
