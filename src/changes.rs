@@ -52,7 +52,7 @@ pub fn diff_against(base_ref: &str, repo_root: &Path) -> std::io::Result<HashSet
 
 /// Run `git -C <repo_root> rev-parse --show-toplevel` to find the root of the
 /// git working tree that contains `repo_root`.
-fn git_toplevel(repo_root: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn git_toplevel(repo_root: &Path) -> std::io::Result<PathBuf> {
     let output = Command::new("git").arg("-C").arg(repo_root).arg("rev-parse").arg("--show-toplevel").output()?;
 
     if !output.status.success() {

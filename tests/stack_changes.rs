@@ -1,0 +1,238 @@
+//! Exercise Git change detection from nested stack declarations through the GHA matrix.
+
+use std::fs;
+use std::process::{Command, Output};
+
+const ROOT: &str = r#"
+locals {
+  size = 1
+}
+stack "group" {
+  source = "${get_repo_root()}/stacks/group"
+  path   = "group"
+  values = {
+    size   = local.size
+    region = "west"
+    root   = "${get_repo_root()}/data"
+  }
+}
+"#;
+
+const CHILD: &str = r#"
+unit "store" {
+  source = "../../modules/store"
+  path   = "store"
+  values = {
+    config = jsonencode({ size = values.size })
+    region = values.region
+  }
+}
+unit "app" {
+  source = "../../modules/app"
+  path   = "app"
+  values = { region = values.region }
+}
+unit "other" {
+  source = "../../modules/other"
+  path   = "other"
+  values = { paths = [values.root] }
+}
+"#;
+
+struct Repo(tempfile::TempDir);
+
+impl Repo {
+    fn new(root: &str) -> Self {
+        let repo = Self(tempfile::tempdir().unwrap());
+        repo.git(&["init", "-q", "--initial-branch=fixture"]);
+        repo.write("live/terragrunt.stack.hcl", root);
+        repo.write("stacks/group/terragrunt.stack.hcl", CHILD);
+        repo.write("modules/app/terragrunt.hcl", "dependency \"store\" {\n config_path = \"../store\"\n}\n");
+        repo.write("modules/other/terragrunt.hcl", "include {\n path = \"${get_repo_root()}/common.hcl\"\n}\n");
+        repo.write("modules/store/main.tf", "");
+        repo.write("common.hcl", "");
+        repo.commit();
+        repo.git(&["branch", "base"]);
+        repo
+    }
+
+    fn git(&self, args: &[&str]) -> Vec<u8> {
+        let output = Command::new("git")
+            .current_dir(self.0.path())
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    }
+
+    fn write(&self, name: &str, content: &str) {
+        let file = self.0.path().join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, content).unwrap();
+    }
+
+    fn commit(&self) {
+        self.git(&["add", "."]);
+        self.git(&["commit", "-qm", "fixture"]);
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_terragrunt-dag"))
+            .current_dir(self.0.path())
+            .args(["live", "--format", "gha", "--base-ref", "base"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn check(&self, args: &[&str], expected: &[&str]) -> String {
+        let output = self.run(args);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        let matrix: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mut changed: Vec<_> = matrix["include"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["changed"] == true)
+            .map(|row| row["working-directory"].as_str().unwrap().rsplit('/').next().unwrap())
+            .collect();
+        changed.sort();
+        assert_eq!(changed, expected, "{stderr}\n{matrix}");
+        stderr
+    }
+}
+
+const COMPARE: &str = "--compare-stack-values";
+const DIRECT: &str = "--cascade-dependencies=false";
+const ALL: &[&str] = &["app", "other", "store"];
+
+#[test]
+fn single_input_preserves_default_and_cascade_and_uses_merge_base() {
+    let repo = Repo::new(ROOT);
+    repo.git(&["checkout", "-qb", "topic"]);
+    repo.write("live/terragrunt.stack.hcl", &ROOT.replace("size = 1", "size = 2"));
+    repo.commit();
+    repo.git(&["checkout", "-q", "base"]);
+    repo.write("live/terragrunt.stack.hcl", &ROOT.replace("west", "east"));
+    repo.commit();
+    repo.git(&["checkout", "-q", "topic"]);
+    let index = fs::read(repo.0.path().join(".git/index")).unwrap();
+    repo.check(&[], ALL);
+    repo.check(&[COMPARE, DIRECT], &["store"]);
+    repo.check(&[COMPARE, "--gha-filter-unchanged"], &["app", "store"]);
+    assert_eq!(index, fs::read(repo.0.path().join(".git/index")).unwrap());
+}
+
+#[test]
+fn shared_values_and_comment_only_edits() {
+    let repo = Repo::new(ROOT);
+    repo.write("live/terragrunt.stack.hcl", &format!("# comment\n{ROOT}"));
+    repo.commit();
+    repo.check(&[COMPARE], &[]);
+    repo.write("live/terragrunt.stack.hcl", &ROOT.replace("west", "east"));
+    repo.commit();
+    repo.check(&[COMPARE, DIRECT], &["app", "store"]);
+}
+
+#[test]
+fn new_leaf_and_source_switch_are_changes_even_with_equal_values() {
+    let repo = Repo::new(ROOT);
+    let child = CHILD.replace("modules/store", "modules/replacement");
+    repo.write(
+        "stacks/group/terragrunt.stack.hcl",
+        &format!("{child}\nunit \"new\" {{\n source = \"../../modules/app\"\n path = \"new\"\n}}\n"),
+    );
+    repo.commit();
+    repo.check(&[COMPARE, DIRECT], &["new", "store"]);
+}
+
+#[test]
+fn independent_file_watches_still_apply() {
+    let repo = Repo::new(ROOT);
+    repo.write("live/terragrunt.stack.hcl", &format!("# comment\n{ROOT}"));
+    repo.write("modules/store/nested/résumé.tf", "# new");
+    repo.write("common.hcl", "# new");
+    repo.commit();
+    repo.check(&[COMPARE, DIRECT], &["other", "store"]);
+    repo.write("live/.terragrunt-stack/group/.terragrunt-stack/app/extra.txt", "new");
+    repo.commit();
+    repo.check(&[COMPARE, DIRECT], ALL);
+}
+
+#[test]
+fn broken_base_or_unresolved_values_never_narrow_selection() {
+    for base in ["stack {", &ROOT.replace("local.size", "local.missing"), &ROOT.replace("local.size", "file(\"x\")")] {
+        let repo = Repo::new(base);
+        repo.write("live/terragrunt.stack.hcl", ROOT);
+        repo.commit();
+        assert!(repo.check(&[COMPARE], ALL).contains("treating all units as changed"));
+    }
+    let repo = Repo::new(ROOT);
+    repo.write("stacks/group/terragrunt.stack.hcl", &CHILD.replace("values.size", "values.missing"));
+    repo.commit();
+    assert!(repo.check(&[COMPARE], ALL).contains("treating all units as changed"));
+    assert!(!repo.run(&[COMPARE, "--strict"]).status.success());
+}
+
+#[test]
+fn missing_base_selects_all_and_unreadable_head_fails() {
+    let repo = Repo::new(ROOT);
+    repo.git(&["branch", "-D", "base"]);
+    assert!(repo.check(&[COMPARE], ALL).contains("treating all units as changed"));
+    repo.write("live/terragrunt.stack.hcl", "stack {");
+    let output = repo.run(&[COMPARE]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot enumerate HEAD"));
+}
+
+#[test]
+fn dirty_checkout_cannot_mask_a_committed_change() {
+    let repo = Repo::new(ROOT);
+    repo.write("live/terragrunt.stack.hcl", &ROOT.replace("size = 1", "size = 2"));
+    repo.commit();
+    repo.write("live/terragrunt.stack.hcl", ROOT);
+    assert!(repo.check(&[COMPARE], ALL).contains("tracked files differ from HEAD"));
+}
+
+#[test]
+fn comparison_requires_gha_and_a_base_ref() {
+    for args in [vec![".", "--format", "gha", COMPARE], vec![".", "--base-ref", "HEAD", COMPARE]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_terragrunt-dag")).args(args).output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(COMPARE));
+    }
+}
+
+#[test]
+fn new_stack_with_identical_inputs_is_selected_by_directory() {
+    let repo = Repo::new(ROOT);
+    let sibling = ROOT.split_once("stack ").unwrap().1.replace("\"group\"", "\"second\"");
+    repo.write("live/terragrunt.stack.hcl", &format!("{ROOT}\nstack {sibling}"));
+    repo.commit();
+    let output = repo.run(&[COMPARE, DIRECT, "--gha-filter-unchanged"]);
+    assert!(output.status.success());
+    let matrix: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = matrix["include"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row["working-directory"].as_str().unwrap().contains("/second/")));
+}
+
+#[test]
+fn ordinary_units_use_their_own_watches() {
+    let repo = Repo::new(ROOT);
+    repo.write("live/plain/terragrunt.hcl", "terraform {\n source = \".\"\n}\n");
+    repo.write("live/terragrunt.stack.hcl", &format!("# comment\n{ROOT}"));
+    repo.commit();
+    repo.check(&[COMPARE], &["plain"]);
+}
+
+#[test]
+fn unmodeled_settings_cannot_silently_hide_changes() {
+    let repo = Repo::new(ROOT);
+    repo.write("live/terragrunt.stack.hcl", &ROOT.replace("  source =", "  extra_setting = true\n  source ="));
+    repo.commit();
+    assert!(repo.check(&[COMPARE], ALL).contains("treating all units as changed"));
+}

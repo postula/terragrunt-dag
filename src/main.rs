@@ -5,7 +5,9 @@ mod report;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use clap::{Parser, Subcommand, ValueEnum};
+use std::collections::HashSet;
 use std::io;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use terragrunt_dag::changes;
@@ -87,6 +89,10 @@ struct Cli {
     #[arg(long, global = true)]
     base_ref: Option<String>,
 
+    /// Compare evaluated stack inputs at the merge base and HEAD (requires --format gha and --base-ref)
+    #[arg(long, requires = "base_ref")]
+    compare_stack_values: bool,
+
     /// For --format gha: emit only units with changed=true. Honors
     /// --cascade-dependencies for downstream cascading.
     #[arg(long, default_value_t = false, global = true)]
@@ -164,6 +170,10 @@ impl From<Format> for OutputFormat {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.compare_stack_values && (cli.command.is_some() || !matches!(cli.format, Format::Gha)) {
+        eprintln!("Error: --compare-stack-values requires --format gha without a subcommand");
+        return ExitCode::FAILURE;
+    }
     let result = match &cli.command {
         None => run(cli),
         Some(Commands::Cycles) => run_cycles_command(&cli),
@@ -189,6 +199,7 @@ fn main() -> ExitCode {
 struct DiscoveredProjects {
     root: Utf8PathBuf,
     projects: Vec<Project>,
+    changed_files: Option<HashSet<PathBuf>>,
 }
 
 /// List the emitted projects on stderr so tools that consume stdout (Atlantis
@@ -242,15 +253,22 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
     }
 
     let cache = ParseCache::new();
-    let expanded = stack::expand_with_options(
-        discovered.units,
-        &discovered.stack_files,
-        &cache,
-        terragrunt_dag::resolver::ResolveOptions {
-            strict: cli.strict || for_plans,
-            ..Default::default()
-        },
-    );
+    let options = terragrunt_dag::resolver::ResolveOptions {
+        strict: cli.strict || for_plans,
+        ..Default::default()
+    };
+    let (expanded, changed_files) = if cli.compare_stack_values {
+        stack::compare::expand_against(
+            &root,
+            cli.base_ref.as_deref().ok_or("missing --base-ref")?,
+            discovered,
+            &cache,
+            options,
+        )?
+    } else {
+        let expanded = stack::expand_with_options(discovered.units, &discovered.stack_files, &cache, options);
+        (expanded, None)
+    };
 
     if cli.verbose && !expanded.synthetic_projects.is_empty() {
         eprintln!("Expanded stacks into {} synthetic units", expanded.synthetic_projects.len());
@@ -328,6 +346,9 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
         if for_plans {
             return Err("Cannot promote plans with an incomplete graph".into());
         }
+        if cli.compare_stack_values {
+            return Err("Cannot compare stack values with an incomplete graph".into());
+        }
     }
 
     // Append synthetic stack-generated projects (filtered by pattern if set).
@@ -348,6 +369,7 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
     Ok(DiscoveredProjects {
         root,
         projects,
+        changed_files,
     })
 }
 
@@ -360,7 +382,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if discovered.projects.is_empty() {
-        let config = build_output_config(&cli, &discovered.root, format)?;
+        let config = build_output_config(&cli, &discovered.root, format, discovered.changed_files)?;
         let output = generate_output(&[], format, &config)?;
         println!("{}", output);
         return Ok(());
@@ -415,7 +437,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Generate output
-    let config = build_output_config(&cli, &discovered.root, format)?;
+    let config = build_output_config(&cli, &discovered.root, format, discovered.changed_files)?;
     let output = generate_output(&discovered.projects, format, &config)?;
     println!("{}", output);
 
@@ -436,6 +458,7 @@ fn build_output_config(
     cli: &Cli,
     root: &Utf8PathBuf,
     format: OutputFormat,
+    compared: Option<HashSet<PathBuf>>,
 ) -> Result<OutputConfig, Box<dyn std::error::Error>> {
     if format != OutputFormat::Gha {
         let format_name = format_label(format);
@@ -465,6 +488,7 @@ fn build_output_config(
     // Resolve the git diff only for --format gha when --base-ref is provided.
     // On failure, warn and fall back to an empty set (i.e. nothing changed).
     let changed_files = match (format, &cli.base_ref) {
+        _ if cli.compare_stack_values => compared,
         (OutputFormat::Gha, Some(base_ref)) => {
             let repo_root = std::path::Path::new(root.as_str());
             match changes::diff_against(base_ref, repo_root) {

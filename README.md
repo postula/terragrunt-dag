@@ -42,6 +42,7 @@ Options:
       --parallel-apply               Enable parallel apply (default: false)
       --cascade-dependencies <BOOL>  Include transitive dependencies (default: true)
       --base-ref <REF>               Git ref to diff against for `gha` change detection (e.g., origin/main)
+      --compare-stack-values         Compare evaluated stack inputs for `gha` with --base-ref
       --gha-filter-unchanged         Drop unchanged units from the `gha` matrix (honors --cascade-dependencies)
       --max-layers <N>               For `gha`: fail non-zero if the DAG needs more than N layer buckets
       --max-units-per-layer <N>      For `gha`: split layers holding more than N matrix cells (default: 256, 0 disables)
@@ -108,7 +109,32 @@ jobs:
         run: terragrunt plan
 ```
 
-`dependencies` and `layer` let callers chain layered jobs via `needs:` instead of per-step `if:` filtering. `--base-ref` requires `git` on PATH (standard in CI); on git failure it warns to stderr and marks all units unchanged. Use `--max-layers <N>` to fail-fast when the DAG exceeds the number of layer-jobs your workflow has hardcoded.
+`dependencies` and `layer` let callers chain layered jobs via `needs:` instead of per-step `if:` filtering. `--base-ref` requires `git` on PATH (standard in CI); by default a Git failure warns on stderr and marks all units unchanged. Use `--max-layers <N>` to fail-fast when the DAG exceeds the number of layer-jobs your workflow has hardcoded.
+
+### Comparing stack inputs
+
+By default, editing a stack file selects every unit beneath it. To narrow that
+selection, run from a clean checkout with enough history to find the merge base.
+
+```sh
+terragrunt-dag ./live --format gha --base-ref origin/main \
+  --compare-stack-values --gha-filter-unchanged
+```
+
+The CLI expands the merge base in a temporary directory using a private Git
+index. It matches generated units by repository-relative directory and selects
+new units, units whose source changed and units whose evaluated `values` changed.
+Module files, includes, explicit watches and files inside a unit still count.
+Dependents follow the usual cascade unless you pass `--cascade-dependencies=false`.
+
+Comparison covers the **whole object**. If every unit receives a map of all
+services, editing one entry selects every recipient, even when its module reads
+only one key. Pass each unit its own slice of the map for narrower selection.
+
+The flag uses the built-in HCL evaluator. A missing merge base, tracked edits,
+an unreadable base stack or an evaluation failure warns and selects all units.
+If the CLI cannot enumerate HEAD, it exits with an error. `--strict` continues
+to reject evaluation failures at HEAD. Omit the flag to avoid the extra checkout.
 
 ### Keeping a wide layer under the matrix cap
 

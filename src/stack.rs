@@ -10,6 +10,8 @@
 //! 2. The stack's units must still appear in the output even when
 //!    `.terragrunt-stack/` hasn't been generated on disk yet.
 
+pub mod compare;
+
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -202,7 +204,17 @@ pub fn expand_with_options(
     cache: &ParseCache,
     opts: ResolveOptions,
 ) -> ExpandedDiscovery {
-    let mut state = ExpandState::new();
+    expand_inner(unit_dirs, stack_files, cache, opts, None)
+}
+
+fn expand_inner(
+    unit_dirs: Vec<Utf8PathBuf>,
+    stack_files: &[Utf8PathBuf],
+    cache: &ParseCache,
+    opts: ResolveOptions,
+    snapshot: Option<&mut compare::Snapshot>,
+) -> ExpandedDiscovery {
+    let mut state = ExpandState::new(snapshot);
 
     for stack_file in stack_files {
         expand_stack_file(stack_file, None, None, 0, &opts, cache, &mut state);
@@ -228,7 +240,8 @@ pub fn expand_with_options(
 
 /// Shared mutable state threaded through every recursive `expand_stack_file`
 /// call. Bundles accumulators so the helper signature stays manageable.
-struct ExpandState {
+struct ExpandState<'a> {
+    snapshot: Option<&'a mut compare::Snapshot>,
     excluded_sources: HashSet<Utf8PathBuf>,
     excluded_unit_dirs: HashSet<Utf8PathBuf>,
     synthetic_projects: Vec<Project>,
@@ -254,9 +267,10 @@ struct ExpandState {
     ancestry: Vec<Utf8PathBuf>,
 }
 
-impl ExpandState {
-    fn new() -> Self {
+impl<'a> ExpandState<'a> {
+    fn new(snapshot: Option<&'a mut compare::Snapshot>) -> Self {
         Self {
+            snapshot,
             excluded_sources: HashSet::new(),
             excluded_unit_dirs: HashSet::new(),
             synthetic_projects: Vec::new(),
@@ -286,7 +300,7 @@ fn expand_stack_file(
     depth: usize,
     opts: &ResolveOptions,
     cache: &ParseCache,
-    state: &mut ExpandState,
+    state: &mut ExpandState<'_>,
 ) {
     // Cycle guard: if we are already mid-expansion of this stack file on the
     // current call chain, skip it. Also serves as the dedup point when both
@@ -308,12 +322,25 @@ fn expand_stack_file(
     let parsed = match parse_stack_file_cached(stack_file, cache) {
         Ok(p) => p,
         Err(e) => {
+            if let Some(snapshot) = &mut state.snapshot {
+                snapshot.incomplete = true;
+            }
             eprintln!("Warning: failed to parse stack file {}: {}", stack_file, e);
             state.visited.remove(&canonical_stack_file);
             state.ancestry.pop();
             return;
         }
     };
+
+    if let Some(snapshot) = &mut state.snapshot {
+        let mut declarations = parsed.body.blocks().filter(|b| matches!(b.identifier(), "unit" | "stack"));
+        snapshot.incomplete |= declarations.clone().count() != parsed.units.len();
+        // Keep the conservative selection for settings the evaluator does not model.
+        snapshot.failed |= declarations.any(|block| {
+            block.body().blocks().next().is_some()
+                || block.body().attributes().any(|a| !matches!(a.key(), "source" | "path" | "values"))
+        });
+    }
 
     let stack_dir = match stack_file.parent() {
         Some(p) => p.to_path_buf(),
@@ -341,7 +368,7 @@ fn expand_stack_file(
     // Evaluate this stack's own `locals { ... }` once so `${local.*}`
     // references in unit sources resolve. We pass the outer values so
     // locals that depend on them can evaluate too.
-    let stack_resolve_ctx_for_locals = resolve_ctx_for(
+    let mut resolve_ctx = resolve_ctx_for(
         stack_dir.clone(),
         Some(stack_dir.clone()),
         *opts,
@@ -349,19 +376,13 @@ fn expand_stack_file(
         Rc::clone(&state.file_io_seen),
         Some(stack_file.to_path_buf()),
     );
-    let stack_locals = evaluate_locals(&parsed.body, &outer_values_for_stack, &stack_resolve_ctx_for_locals)
-        .unwrap_or_else(|_| empty_object());
+    resolve_ctx.comparing = state.snapshot.is_some();
+    let stack_locals = evaluate_locals(&parsed.body, &outer_values_for_stack, &resolve_ctx).unwrap_or_else(|_| {
+        state.eval_report.borrow_mut().values_failures += 1;
+        empty_object()
+    });
 
-    let resolve_ctx = resolve_ctx_for(
-        stack_dir.clone(),
-        Some(stack_dir.clone()),
-        *opts,
-        Rc::clone(&state.eval_report),
-        Rc::clone(&state.file_io_seen),
-        Some(stack_file.to_path_buf()),
-    )
-    .with_values(outer_values_for_stack.clone())
-    .with_locals(stack_locals.clone());
+    let resolve_ctx = resolve_ctx.with_values(outer_values_for_stack.clone()).with_locals(stack_locals.clone());
 
     for unit in &parsed.units {
         // Catch literal remote sources before path-join collapses `git::ssh://`
@@ -369,6 +390,9 @@ fn expand_stack_file(
         if let PathExpr::Literal(s) = &unit.source
             && crate::parser::is_remote_path(camino::Utf8Path::new(s))
         {
+            if let Some(snapshot) = &mut state.snapshot {
+                snapshot.incomplete = true;
+            }
             if unit.kind == BlockKind::Stack {
                 state.eval_report.borrow_mut().remote_sources_skipped += 1;
             }
@@ -389,6 +413,9 @@ fn expand_stack_file(
         let canonical_source = resolved_source.canonicalize_utf8().unwrap_or(resolved_source.clone());
 
         if crate::parser::is_remote_path(&canonical_source) {
+            if let Some(snapshot) = &mut state.snapshot {
+                snapshot.incomplete = true;
+            }
             if unit.kind == BlockKind::Stack {
                 state.eval_report.borrow_mut().remote_sources_skipped += 1;
             }
@@ -403,7 +430,7 @@ fn expand_stack_file(
 
         // Bound values either come from the on-disk parent stack chain (top-level)
         // or from the inherited values already supplied to this call (recursion).
-        let bound_values = if inherited_values_for_unit_is_inline(depth) {
+        let bound_values = if inherited_values_for_unit_is_inline(depth) && !resolve_ctx.comparing {
             fold_frames(
                 &collect_stack_frames(&unit_dir),
                 *opts,
@@ -411,8 +438,12 @@ fn expand_stack_file(
                 Rc::clone(&state.file_io_seen),
             )
         } else {
-            evaluate_unit_values(unit, &outer_values_for_stack, &stack_locals, stack_file, &resolve_ctx)
-                .or_else(|| Some(outer_values_for_stack.clone()))
+            let evaluated =
+                evaluate_unit_values(unit, &outer_values_for_stack, &stack_locals, stack_file, &resolve_ctx);
+            if resolve_ctx.comparing && unit.values_expr.is_some() && evaluated.is_none() {
+                state.eval_report.borrow_mut().values_failures += 1;
+            }
+            evaluated.or_else(|| Some(outer_values_for_stack.clone()))
         };
 
         if let Some(values) = bound_values.clone() {
@@ -465,7 +496,17 @@ fn expand_stack_file(
             continue;
         }
 
-        let project = build_synthetic_project(&unit_dir, &canonical_source, &state.ancestry, cache, bound_values);
+        let project = build_synthetic_project(
+            &unit_dir,
+            &canonical_source,
+            &state.ancestry,
+            cache,
+            bound_values.as_ref(),
+            state.snapshot.as_deref_mut(),
+        );
+        if let Some(snapshot) = &mut state.snapshot {
+            snapshot.record(&unit_dir, canonical_source, bound_values);
+        }
         state.synthetic_projects.push(project);
     }
 
@@ -503,7 +544,7 @@ fn try_recurse_into_child_stack(
     depth: usize,
     opts: &ResolveOptions,
     cache: &ParseCache,
-    state: &mut ExpandState,
+    state: &mut ExpandState<'_>,
 ) -> RecurseOutcome {
     if !child_stack_file.exists() {
         state.eval_report.borrow_mut().missing_child_stack += 1;
@@ -547,14 +588,18 @@ fn build_synthetic_project(
     source_module: &Utf8Path,
     stack_ancestry: &[Utf8PathBuf],
     cache: &ParseCache,
-    bound_values: Option<hcl::Value>,
+    bound_values: Option<&hcl::Value>,
+    snapshot: Option<&mut compare::Snapshot>,
 ) -> Project {
     let unit_hcl = unit_dir.join("terragrunt.hcl");
 
-    // Watch files always include the shared module sources plus every stack
-    // file on the path to this unit, not just the innermost one: each passes
-    // `values` down to the next, so an edit to any of them can change what
-    // this unit is instantiated with.
+    // Replace only implicit ancestor watches. Explicit references to the
+    // same files still come from the processor.
+    let stack_ancestry = if snapshot.is_some() {
+        &[]
+    } else {
+        stack_ancestry
+    };
     let module_hcl_glob = source_module.join("**/*.hcl");
     let module_tf_glob = source_module.join("**/*.tf*");
     let base_watches = || {
@@ -564,8 +609,10 @@ fn build_synthetic_project(
         w
     };
 
-    let process_result = match bound_values.clone() {
-        Some(values) if unit_hcl.exists() => process_project_with_deps_with_values(unit_dir, cache, true, values),
+    let process_result = match bound_values {
+        Some(values) if unit_hcl.exists() => {
+            process_project_with_deps_with_values(unit_dir, cache, true, values.clone())
+        }
         _ if unit_hcl.exists() => process_project_with_deps(unit_dir, cache, true),
         _ => {
             // The shared module's terragrunt.hcl carries the templated config.
@@ -576,7 +623,7 @@ fn build_synthetic_project(
                     source_module: source_module.to_path_buf(),
                     unit_dir: unit_dir.to_path_buf(),
                 };
-                crate::processor::process_synthetic_unit(&anchor, cache, true, bound_values.clone())
+                crate::processor::process_synthetic_unit(&anchor, cache, true, bound_values.cloned())
             } else {
                 return Project {
                     name: derive_project_name(unit_dir),
@@ -602,6 +649,9 @@ fn build_synthetic_project(
             project
         }
         Err(e) => {
+            if let Some(snapshot) = snapshot {
+                snapshot.failed = true;
+            }
             eprintln!("Warning: failed to process generated unit {}: {}; using synthetic fallback", unit_dir, e);
             Project {
                 name: derive_project_name(unit_dir),
