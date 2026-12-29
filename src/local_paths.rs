@@ -80,6 +80,15 @@ impl Visit for References {
             | "read_tfvars_file"
             | "read_terragrunt_config"
             | "sops_decrypt_file" => Usage::File,
+            "trim" | "trimprefix" | "trimsuffix" => {
+                // A prefix, suffix or character set can look like a local directory.
+                for (i, arg) in call.args.iter().enumerate() {
+                    if i != 1 || !matches!(arg, Expression::String(_)) {
+                        self.visit_expr(arg);
+                    }
+                }
+                return;
+            }
             "mark_as_read" => Usage::Mark,
             "mark_glob_as_read" => {
                 // An optional boundary precedes the pattern. Our limit remains the Git root.

@@ -943,7 +943,10 @@ fn materialize(repo: &Repo, name: &str) {
 }
 
 fn generated_pair() -> (Repo, Repo) {
-    let repo = runtime_stack();
+    generate_both(runtime_stack())
+}
+
+fn generate_both(repo: Repo) -> (Repo, Repo) {
     let base = Repo(tempfile::Builder::new().prefix("base with spaces ").tempdir().unwrap());
     repo.git(&["clone", "-q", "--local", ".", base.0.path().to_str().unwrap()]);
     materialize(&repo, "before");
@@ -1086,4 +1089,47 @@ fn runtime_locals_do_not_erase_static_edges_or_execute_commands() {
     repo.check(&[GENERATED], &["app", "store"]);
     assert!(!repo.0.path().join("unexpected").exists());
     assert!(!repo.0.path().join("live/unexpected").exists());
+}
+
+#[test]
+fn string_trim_arguments_do_not_watch_matching_directories() {
+    let repo = Repo::new(ROOT);
+    repo.write(
+        "common.hcl",
+        r#"locals {
+  name = trimprefix(path_relative_to_include(), "live/")
+  trimmed = trimsuffix("label", "live/")
+  key = trim("key", "live/")
+}"#,
+    );
+    repo.commit();
+    repo.git(&["branch", "-f", "base"]);
+    repo.write("live/unrelated.txt", "edited");
+    repo.commit();
+    repo.check(&[], &[]);
+    repo.check(&[COMPARE], &[]);
+}
+
+#[test]
+fn broad_watches_match_git_files_but_never_stack_input_changes() {
+    let repo = runtime_stack();
+    repo.write(
+        "modules/other/terragrunt.hcl",
+        r#"locals {
+  configs = mark_glob_as_read("${get_repo_root()}/live/**/*")
+}"#,
+    );
+    repo.commit();
+    repo.git(&["branch", "-f", "base"]);
+    let (repo, base) = generate_both(repo);
+    let dir = base.0.path().to_str().unwrap();
+    let args = [COMPARE, GENERATED_BASE, dir, DIRECT];
+    repo.write("runtime.json", r#"{"name":"after"}"#);
+    repo.commit();
+    materialize(&repo, "after");
+    repo.check(&args, &["app"]);
+    repo.check(&[COMPARE, GENERATED_BASE, dir, "--filter", "**/other"], &[]);
+    repo.write("live/config/shared.yaml", "changed");
+    repo.commit();
+    repo.check(&args, &["app", "other"]);
 }

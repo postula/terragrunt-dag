@@ -29,7 +29,15 @@ impl Snapshot {
     }
 }
 
-/// Expand HEAD and replace implicit ancestor watches with changed unit directories.
+/// Git paths and stack unit identities are separate so a directory watch
+/// cannot turn a sibling's input change into a file change.
+#[derive(Default)]
+pub struct StackChanges {
+    pub files: HashSet<PathBuf>,
+    pub units: HashSet<String>,
+}
+
+/// Expand HEAD and compare each unit to its merge-base inputs.
 /// Returns no change filter on uncertainty, or an error if HEAD cannot be enumerated.
 pub fn expand_against(
     root: &Utf8Path,
@@ -37,7 +45,7 @@ pub fn expand_against(
     files: DiscoveredFiles,
     cache: &ParseCache,
     options: ResolveOptions,
-) -> io::Result<(ExpandedDiscovery, Option<HashSet<PathBuf>>)> {
+) -> io::Result<(ExpandedDiscovery, Option<StackChanges>)> {
     let diff = diff(root, base_ref);
     if let Ok((_, _, files)) = &diff {
         cache.set_changed_files(files);
@@ -121,9 +129,12 @@ fn compare(
     changed: HashSet<PathBuf>,
     head: Snapshot,
     options: ResolveOptions,
-) -> io::Result<HashSet<PathBuf>> {
+) -> io::Result<StackChanges> {
     if head.leaves.is_empty() {
-        return Ok(changed);
+        return Ok(StackChanges {
+            files: changed,
+            ..Default::default()
+        });
     }
 
     // Use a private index so neither the caller's index nor Git's worktree
@@ -146,11 +157,11 @@ fn compare_tree(
     root: &Utf8Path,
     repo: &Utf8Path,
     tree: &Utf8Path,
-    mut changed: HashSet<PathBuf>,
+    changed: HashSet<PathBuf>,
     head: Snapshot,
     options: ResolveOptions,
     cache: &ParseCache,
-) -> io::Result<HashSet<PathBuf>> {
+) -> io::Result<StackChanges> {
     let scan = tree.join(root.strip_prefix(repo).map_err(Error::other)?);
     if let Some(generated) = &cache.generated {
         generated.check(&scan)?;
@@ -168,6 +179,7 @@ fn compare_tree(
         }
     }
 
+    let mut units = HashSet::new();
     for (dir, (source, values)) in head.leaves {
         let key = tree.join(dir.strip_prefix(repo).map_err(Error::other)?);
         if let Some((old_source, mut old_values)) = previous.leaves.remove(&key) {
@@ -183,9 +195,12 @@ fn compare_tree(
                 continue;
             }
         }
-        changed.insert(dir.into_std_path_buf());
+        units.insert(dir.into_string());
     }
-    Ok(changed)
+    Ok(StackChanges {
+        files: changed,
+        units,
+    })
 }
 
 // Absolute paths returned by HCL directory helpers depend on the checkout.

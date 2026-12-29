@@ -208,6 +208,7 @@ struct DiscoveredProjects {
     root: Utf8PathBuf,
     projects: Vec<Project>,
     changed_files: Option<HashSet<PathBuf>>,
+    changed_units: HashSet<String>,
 }
 
 /// List the emitted projects on stderr so tools that consume stdout (Atlantis
@@ -273,14 +274,18 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
         strict: cli.strict || for_plans || generated,
         ..Default::default()
     };
-    let (expanded, mut changed_files) = if cli.compare_stack_values {
-        stack::compare::expand_against(
+    let (expanded, mut changed_files, changed_units) = if cli.compare_stack_values {
+        let (expanded, changes) = stack::compare::expand_against(
             &root,
             cli.base_ref.as_deref().ok_or("missing --base-ref")?,
             discovered,
             &cache,
             options,
-        )?
+        )?;
+        match changes {
+            Some(changes) => (expanded, Some(changes.files), changes.units),
+            None => (expanded, None, HashSet::new()),
+        }
     } else {
         let changed = match (&cli.command, &cli.format, &cli.base_ref) {
             (None, Format::Gha, Some(base_ref)) => {
@@ -298,7 +303,7 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
             _ => None,
         };
         let expanded = stack::expand_with_options(discovered.units, &discovered.stack_files, &cache, options);
-        (expanded, changed)
+        (expanded, changed, HashSet::new())
     };
 
     if cli.verbose && !expanded.synthetic_projects.is_empty() {
@@ -419,6 +424,7 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
         root,
         projects,
         changed_files,
+        changed_units,
     })
 }
 
@@ -486,7 +492,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     // Generate output
     let config = build_output_config(&cli, &discovered.root, format, discovered.changed_files)?;
-    let output = generate_output(&discovered.projects, format, &config)?;
+    let output = if cli.compare_stack_values {
+        terragrunt_dag::output::generate_gha(&discovered.projects, &config, &discovered.changed_units)?
+    } else {
+        generate_output(&discovered.projects, format, &config)?
+    };
     println!("{}", output);
 
     Ok(())

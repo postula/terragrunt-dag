@@ -83,6 +83,15 @@ pub(crate) fn git_toplevel(repo_root: &Path) -> std::io::Result<PathBuf> {
 /// populated as absolute paths in `crate::processor`). A mismatch would
 /// silently drop propagation, hence the debug assertion below.
 pub fn compute_changed_units(projects: &[Project], changed: &HashSet<PathBuf>, cascade: bool) -> HashSet<String> {
+    compute_changed_units_with_inputs(projects, changed, &HashSet::new(), cascade)
+}
+
+pub(crate) fn compute_changed_units_with_inputs(
+    projects: &[Project],
+    changed: &HashSet<PathBuf>,
+    units: &HashSet<String>,
+    cascade: bool,
+) -> HashSet<String> {
     // Catch silent identity drift between `Project.dir` keys and the strings
     // stored in `project_dependencies`. Both must be absolute paths.
     debug_assert!(
@@ -90,9 +99,11 @@ pub fn compute_changed_units(projects: &[Project], changed: &HashSet<PathBuf>, c
         "compute_changed_units: project_dependencies must be absolute paths to match `dir` keys",
     );
 
-    // Seed with units whose own files changed.
-    let mut changed_units: HashSet<String> =
-        projects.iter().filter(|p| unit_is_changed(p, changed)).map(|p| p.dir.to_string()).collect();
+    let mut changed_units: HashSet<String> = projects
+        .iter()
+        .filter(|p| units.contains(p.dir.as_str()) || unit_is_changed(p, changed))
+        .map(|p| p.dir.to_string())
+        .collect();
 
     if !cascade {
         return changed_units;

@@ -227,7 +227,9 @@ stop the scan. Comparison never mixes generated and statically evaluated values.
 - Prepare fresh, isolated checkouts with trusted Git metadata and configuration.
   Generate both trees from their respective revisions with consistent tooling.
   Keep them read-only during the scan. Git cannot attest to the freshness of
-  ignored generated files. Discard stale output before generation.
+  ignored generated files. Discard stale output before generation. Reusing an
+  old tree can silently miss changes, including edits to files read through
+  `run_cmd`. Stack file timestamps alone cannot detect those edits.
 - Use this mode for local stack sources under the repository root with the
   standard `.terragrunt-stack` layout. Keep generated files private. For
   saved plans use the same mode and protect the checkout and generated
