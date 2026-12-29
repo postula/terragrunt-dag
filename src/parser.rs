@@ -181,9 +181,14 @@ fn extract_dependencies_block(block: &hcl::Block) -> Vec<ExtractedDep> {
         return vec![];
     };
 
-    // Extract array elements
+    // Keep computed lists intact until the unit's values are bound.
     let hcl::Expression::Array(items) = attr.expr() else {
-        return vec![];
+        return vec![ExtractedDep {
+            kind: DependencyKind::Project,
+            path: PathExpr::HclExpr(attr.expr().clone()),
+            name: None,
+            enabled: None,
+        }];
     };
 
     items

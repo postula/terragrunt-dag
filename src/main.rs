@@ -349,13 +349,20 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
         }
     }
 
+    if cache.has_unresolved_dependencies() {
+        if cli.strict || for_plans {
+            return Err("Cannot determine dependency order under --strict".into());
+        }
+        eprintln!("Warning: unresolved dependency paths may leave the graph incomplete");
+    }
+
     if !errors.is_empty() {
         eprintln!("Warning: {} projects failed to process:", errors.len());
         for (path, error) in &errors {
             eprintln!("  {}: {}", path, error);
         }
-        if for_plans {
-            return Err("Cannot promote plans with an incomplete graph".into());
+        if for_plans || cli.strict {
+            return Err("Cannot use an incomplete graph under --strict".into());
         }
         if cli.compare_stack_values {
             return Err("Cannot compare stack values with an incomplete graph".into());

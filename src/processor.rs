@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rayon::prelude::*;
@@ -63,6 +64,7 @@ pub struct StackBinding {
 /// Thread-safe for parallel processing with rayon.
 /// Caches parsed configs to avoid re-parsing the same file.
 pub struct ParseCache {
+    unresolved_dependencies: AtomicBool,
     pub(crate) paths: crate::local_paths::PathCache,
     /// Map from canonicalized file path to parsed config
     cache: RwLock<HashMap<Utf8PathBuf, CachedConfig>>,
@@ -78,11 +80,17 @@ impl ParseCache {
     /// Create a new empty parse cache
     pub fn new() -> Self {
         Self {
+            unresolved_dependencies: AtomicBool::new(false),
             cache: RwLock::new(HashMap::new()),
             paths: Default::default(),
             stack_bindings: RwLock::new(HashMap::new()),
             stack_parses: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Whether a direct dependency expression failed to resolve during this scan.
+    pub fn has_unresolved_dependencies(&self) -> bool {
+        self.unresolved_dependencies.load(Ordering::Relaxed)
     }
 
     /// Retain changed paths so deleted files and directories still match their consumers.
@@ -316,6 +324,7 @@ fn process_project_with_deps_inner_anchored(
         watch_files: &mut watch_files,
         has_terraform_source: &mut has_terraform_source,
         cascade,
+        transitive: false,
         values: values.as_ref(),
         anchor,
     };
@@ -348,6 +357,7 @@ struct LoadContext<'a> {
     watch_files: &'a mut Vec<Utf8PathBuf>,
     has_terraform_source: &'a mut bool,
     cascade: bool,
+    transitive: bool,
     /// Bound `values` for the unit currently being processed.
     values: Option<&'a hcl::Value>,
     /// Set when processing a stack unit that has not been generated on disk.
@@ -440,7 +450,15 @@ fn load_config_recursive(config_path: &Utf8Path, ctx: &mut LoadContext) -> Resul
                 // Resolve NOW with correct context
                 // Use resolve_all to handle conditional expressions (both branches)
                 // Store absolute path as string - output module will convert to name
-                for resolved in dep_resolve_ctx.resolve_all(&dep.path) {
+                let Some(paths) = dep_resolve_ctx.dependency_paths(&dep.path) else {
+                    // Transitive scans do not carry the target's stack bindings.
+                    // Its own scan will check the expression with those values.
+                    if !ctx.transitive && dep.enabled != Some(false) {
+                        ctx.cache.unresolved_dependencies.store(true, Ordering::Relaxed);
+                    }
+                    continue;
+                };
+                for resolved in paths {
                     // Skip empty paths and paths that don't look like valid projects
                     // (conditional deps often have "" as fallback)
                     if resolved.as_str().is_empty() {
@@ -537,6 +555,7 @@ fn load_config_recursive(config_path: &Utf8Path, ctx: &mut LoadContext) -> Resul
                     project_dependencies: &mut dep_project_deps,
                     watch_files: &mut dep_watch_files,
                     has_terraform_source: &mut dep_has_terraform,
+                    transitive: true,
                     cascade: false, // Don't cascade recursively - we handle it iteratively here
                     // Bound `values` apply only to the synthetic unit itself, not
                     // to its transitive dependencies.

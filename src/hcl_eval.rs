@@ -129,6 +129,10 @@ pub fn build_context_unbound<'a>(values: &Value, locals: &Value) -> Context<'a> 
 
 fn register_helpers(ctx: &mut Context<'_>) {
     ctx.declare_func(
+        "compact",
+        FuncDef::builder().param(ParamType::Array(Box::new(ParamType::Any))).build(compact_func),
+    );
+    ctx.declare_func(
         "merge",
         FuncDef::builder().variadic_param(ParamType::Object(Box::new(ParamType::Any))).build(merge_func),
     );
@@ -390,6 +394,17 @@ fn join_func(args: hcl::eval::FuncArgs) -> Result<Value, String> {
     };
     let parts: Vec<String> = items.iter().map(value_to_display_string).collect();
     Ok(Value::String(parts.join(&sep)))
+}
+
+fn compact_func(args: hcl::eval::FuncArgs) -> Result<Value, String> {
+    let Some(Value::Array(mut values)) = args.into_values().into_iter().next() else {
+        return Err("compact expects a list".into());
+    };
+    values.retain(|v| !matches!(v, Value::Null) && v.as_str() != Some(""));
+    if values.iter().any(|v| v.as_str().is_none()) {
+        return Err("compact expects strings".into());
+    }
+    Ok(Value::Array(values))
 }
 
 fn concat_func(args: hcl::eval::FuncArgs) -> Result<Value, String> {
@@ -883,6 +898,44 @@ fn rewrite_try(
     }
 }
 
+// Keep independent fields when a sibling needs an unavailable runtime input.
+// A merge must discard earlier keys if an unknown later map could override them.
+pub(crate) fn partial_object(expr: &hcl::Expression, ctx: &Context<'_>, resolve: &ResolveContext) -> Option<Value> {
+    use hcl::Expression as E;
+    let field =
+        |expr: &E| evaluate_expression_with_ctx(expr, ctx, resolve).ok().or_else(|| partial_object(expr, ctx, resolve));
+    let mut out = hcl::Map::new();
+    match expr {
+        E::Parenthesis(inner) => return partial_object(inner, ctx, resolve),
+        E::Object(items) => {
+            for (key, expr) in items {
+                let key = match key {
+                    hcl::expr::ObjectKey::Identifier(id) => id.to_string(),
+                    hcl::expr::ObjectKey::Expression(E::String(key)) => key.clone(),
+                    _ => return None,
+                };
+                if let Some(value) = field(expr) {
+                    out.insert(key, value);
+                }
+            }
+        }
+        E::FuncCall(call) if call.name.namespace.is_empty() && call.name.name.as_str() == "merge" => {
+            for arg in &call.args {
+                if let Ok(Value::Object(map)) = evaluate_expression_with_ctx(arg, ctx, resolve) {
+                    out.extend(map);
+                } else {
+                    out.clear();
+                    if let Some(Value::Object(map)) = partial_object(arg, ctx, resolve) {
+                        out.extend(map);
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(Value::Object(out))
+}
+
 /// Evaluate every attribute of every `locals { ... }` block.
 ///
 /// Terragrunt resolves locals in topological order based on data
@@ -906,28 +959,34 @@ pub fn evaluate_locals(body: &hcl::Body, values: &Value, resolve_ctx: &ResolveCo
     }
 
     let mut locals_obj = hcl::Map::new();
-    loop {
-        let mut progressed = false;
-        let mut remaining = Vec::with_capacity(pending.len());
-        for (key, expr) in pending.drain(..) {
-            let snapshot = Value::Object(locals_obj.clone());
-            let ctx = build_context(values, &snapshot, resolve_ctx);
-            match evaluate_expression_with_ctx(expr, &ctx, resolve_ctx) {
-                Ok(value) => {
-                    locals_obj.insert(key, value);
-                    progressed = true;
+    let mut recover = false;
+    while !pending.is_empty() {
+        let before = pending.len();
+        pending.retain(|(key, expr)| {
+            let ctx = build_context(values, &Value::Object(locals_obj.clone()), resolve_ctx);
+            let value = evaluate_expression_with_ctx(expr, &ctx, resolve_ctx).ok().or_else(|| {
+                if recover {
+                    partial_object(expr, &ctx, resolve_ctx)
+                } else {
+                    None
                 }
-                Err(_) => remaining.push((key, expr)),
+            });
+            if let Some(value) = value {
+                locals_obj.insert(key.clone(), value);
+                false
+            } else {
+                true
             }
+        });
+        if pending.len() == before {
+            if resolve_ctx.comparing {
+                return Err("unresolved stack locals".into());
+            }
+            if recover || resolve_ctx.options.strict {
+                break;
+            }
+            recover = true;
         }
-        pending = remaining;
-        if pending.is_empty() || !progressed {
-            break;
-        }
-    }
-
-    if resolve_ctx.comparing && !pending.is_empty() {
-        return Err("unresolved stack locals".into());
     }
     Ok(Value::Object(locals_obj))
 }

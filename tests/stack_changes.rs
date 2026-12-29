@@ -823,3 +823,57 @@ fn local_paths_example_selects_only_consumers_and_dependents() {
         repo.check(&["--gha-filter-unchanged"], cascade);
     }
 }
+
+#[test]
+fn nested_values_keep_literal_edges_when_an_unrelated_input_fails() {
+    let repo = Repo::new(ROOT);
+    repo.write(
+        "stacks/group/terragrunt.stack.hcl",
+        &CHILD.replace(
+            "values = { region = values.region }",
+            r#"values = merge({ label = values.region }, { links = { db = "../store" }, runtime = values.unknown })"#,
+        ),
+    );
+    repo.write("modules/app/terragrunt.hcl", "dependencies {\n paths = [values.links.db]\n}");
+    repo.commit();
+    repo.git(&["branch", "-f", "base"]);
+    repo.write("modules/store/main.tf", "# changed");
+    repo.commit();
+    repo.check(&[DIRECT], &["store"]);
+    repo.check(&[], &["app", "store"]);
+    assert!(!repo.run(&["--strict"]).status.success());
+    assert!(repo.check(&[COMPARE], ALL).contains("treating all units as changed"));
+}
+
+#[test]
+fn computed_dependency_lists_and_interpolated_relative_paths_preserve_order() {
+    let repo = Repo::new(ROOT);
+    repo.write(
+        "stacks/group/terragrunt.stack.hcl",
+        &CHILD.replace(
+            "values = { region = values.region }",
+            r#"values = { name = "store", links = { db = "../store" } }"#,
+        ),
+    );
+    for paths in [
+        r#"compact([try(values.links.db, ""), try(values.missing, ""), null])"#,
+        r#"["../${values.name}"]"#,
+        r#"compact(["../${values.name}"])"#,
+    ] {
+        repo.write("modules/app/terragrunt.hcl", &format!("dependencies {{\n paths = {paths}\n}}"));
+        repo.commit();
+        repo.git(&["branch", "-f", "base"]);
+        repo.write("modules/store/main.tf", &format!("# {paths}"));
+        repo.commit();
+        repo.check(&["--strict"], &["app", "store"]);
+    }
+    repo.write(
+        "modules/app/terragrunt.hcl",
+        r#"dependencies {
+  paths = compact([try(values.unknown, "")])
+}"#,
+    );
+    assert!(repo.run(&["--strict"]).status.success());
+    repo.write("modules/app/terragrunt.hcl", "dependencies {\n paths = unsupported(values.links)\n}");
+    assert!(!repo.run(&["--strict"]).status.success());
+}
