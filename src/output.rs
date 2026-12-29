@@ -1,7 +1,7 @@
 //! JSON/YAML output serialization.
 
 use crate::Project;
-use crate::changes::compute_changed_units;
+use crate::changes::compute_changed_units_with_inputs;
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -745,13 +745,20 @@ fn generate_digger(projects: &[Project], config: &OutputConfig) -> Result<String
 /// Output is a compact JSON object with a single `include` array; downstream
 /// jobs consume it via `${{ fromJSON(...) }}` as a matrix. Each entry carries
 /// the unit name, working directory, derived dependency names, DAG layer, and
-/// a `changed` flag computed from `config.changed_files`.
-fn generate_gha(projects: &[Project], config: &OutputConfig) -> Result<String, OutputError> {
+/// a `changed` flag computed from Git files and exact stack unit directories.
+/// Returns an error when the configured layer limit is exceeded.
+pub fn generate_gha(
+    projects: &[Project],
+    config: &OutputConfig,
+    units: &HashSet<String>,
+) -> Result<String, OutputError> {
     // Compute changed set once. When `cascade_unchanged` is set, dependents of
     // changed units are pulled in via DAG-edge propagation; otherwise only the
     // directly-changed seed set is returned.
-    let changed_units: Option<HashSet<String>> =
-        config.changed_files.as_ref().map(|set| compute_changed_units(projects, set, config.cascade_unchanged));
+    let changed_units: Option<HashSet<String>> = config
+        .changed_files
+        .as_ref()
+        .map(|set| compute_changed_units_with_inputs(projects, set, units, config.cascade_unchanged));
 
     // Drop unchanged units *before* assigning layers. Computing layers over the
     // full DAG and filtering afterwards leaves gaps: a changed sink keeps its
@@ -858,7 +865,7 @@ pub fn generate_output(
         OutputFormat::Yaml => generate_yaml(projects, config),
         OutputFormat::Atlantis => generate_atlantis(projects, config),
         OutputFormat::Digger => generate_digger(projects, config),
-        OutputFormat::Gha => generate_gha(projects, config),
+        OutputFormat::Gha => generate_gha(projects, config, &HashSet::new()),
     }
 }
 
