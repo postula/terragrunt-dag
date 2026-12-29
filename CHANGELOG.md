@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1]
+
+### Fixed
+
+- Release builds use the tagged Rust toolchain and lockfile, matching CI.
+  Removed the duplicate homepage that caused Cargo 1.101 to reject builds
+  with warnings denied.
+- Development and release builds now use Rust 1.101.0. CI also runs the
+  test suite on the minimum supported Rust version, 1.91.1.
+
+[0.9.1]: https://github.com/postula/terragrunt-dag/releases/tag/v0.9.1
+
 ## [0.9.0]
 
 ### Added
