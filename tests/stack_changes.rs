@@ -1137,7 +1137,15 @@ fn broad_watches_match_git_files_but_never_stack_input_changes() {
 #[test]
 fn disabled_dependencies_do_not_create_edges_cycles_or_cascades() {
     let repo = Repo::new(ROOT);
-    for guard in ["false", "local.on", r#"local.on && local.target != """#, "values.region == \"east\""] {
+    for guard in [
+        "false",
+        "local.on",
+        r#"local.on && local.target != """#,
+        "values.region == \"east\"",
+        r#"local.target == "other""#,
+        r#"local.target != "store""#,
+        r#"local.target == "other" ? true : false"#,
+    ] {
         repo.write(
             "modules/app/terragrunt.hcl",
             &format!(
@@ -1168,12 +1176,21 @@ dependency "unused" {{
 #[test]
 fn unknown_dependency_guards_retain_edges() {
     let repo = Repo::new(ROOT);
-    for guard in ["true", "local.unknown", r#"fileexists("flag")"#, "try(unknown(), false)", "local.runtime"] {
+    for guard in [
+        "true",
+        "local.unknown",
+        r#"fileexists("flag")"#,
+        "try(unknown(), false)",
+        "local.runtime",
+        r#"local.label == "example""#,
+        r#"local.label != "other" ? true : false"#,
+    ] {
         repo.write(
             "modules/app/terragrunt.hcl",
             &format!(
                 r#"
 locals {{
+  label = "example"
   runtime = try(run_cmd("false"), false)
 }}
 dependency "store" {{
