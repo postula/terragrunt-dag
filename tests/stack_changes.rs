@@ -42,9 +42,14 @@ unit "other" {
 struct Repo(tempfile::TempDir);
 
 impl Repo {
-    fn new(root: &str) -> Self {
+    fn empty() -> Self {
         let repo = Self(tempfile::tempdir().unwrap());
         repo.git(&["init", "-q", "--initial-branch=fixture"]);
+        repo
+    }
+
+    fn new(root: &str) -> Self {
+        let repo = Self::empty();
         repo.write("live/terragrunt.stack.hcl", root);
         repo.write("stacks/group/terragrunt.stack.hcl", CHILD);
         repo.write(
@@ -785,4 +790,36 @@ unit "second" {
     repo.commit();
     repo.check(&[DIRECT], &["second"]);
     repo.check(&[DIRECT, COMPARE], &["second"]);
+}
+
+#[test]
+fn local_paths_example_selects_only_consumers_and_dependents() {
+    let repo = Repo::empty();
+    let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/local-paths");
+    for entry in walkdir::WalkDir::new(&example) {
+        let entry = entry.unwrap();
+        if entry.file_type().is_file() {
+            let relative = entry.path().strip_prefix(&example).unwrap();
+            repo.write(relative.to_str().unwrap(), &fs::read_to_string(entry.path()).unwrap());
+        }
+    }
+    repo.commit();
+
+    for (path, direct, cascade) in [
+        ("charts/web/templates/configmap.yaml", &["web"][..], &["checks", "web"][..]),
+        ("policies/web.json", &["web"], &["checks", "web"]),
+        ("policies/other.json", &[], &[]),
+        ("shared/checks/health.json", &["checks"], &["checks"]),
+        ("shared/checks/notes.txt", &[], &[]),
+        ("shared/worker/settings.yaml", &["worker"], &["worker"]),
+        ("shared/worker/nested/new.yaml", &["worker"], &["worker"]),
+    ] {
+        repo.git(&["branch", "-f", "base"]);
+        let mut contents = fs::read_to_string(repo.0.path().join(path)).unwrap_or_default();
+        contents.push('\n');
+        repo.write(path, &contents);
+        repo.commit();
+        repo.check(&[DIRECT], direct);
+        repo.check(&["--gha-filter-unchanged"], cascade);
+    }
 }
