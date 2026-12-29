@@ -569,3 +569,220 @@ inputs = { directory = "../../charts/other" }"#,
     repo.commit();
     repo.check(&[DIRECT], &["adapter", "other"]);
 }
+
+fn path_repo() -> Repo {
+    let repo = Repo::new("");
+    repo.write(
+        "live/assets/terragrunt.hcl",
+        r#"terraform {
+  source = "${get_path_to_repo_root()}//modules/assets"
+}
+inputs = {
+  plugins = [{ location = "../../shared/plugins.v2" }]
+  policy = "${get_repo_root()}/shared/policy.json"
+  metadata = jsondecode(file("${get_terragrunt_dir()}/../../shared/info"))
+}"#,
+    );
+    repo.write(
+        "modules/assets/main.tf",
+        r#"module "renderer" {
+  source = "./renderer"
+}
+locals {
+  hash = filesha256("${path.module}/../../shared/sha")
+  files = fileset("${path.module}/../../shared/specs", "*.yaml")
+}"#,
+    );
+    repo.write(
+        "modules/assets/renderer/main.tf",
+        r#"resource "example" "service" {
+  config = { data = templatefile("${path.root}/../../shared/config.tftpl", {}) }
+  command = "${path.module}/../../../shared/start"
+  marker = fileexists("NOTICE")
+  blob = filebase64(abspath("../../shared/blob"))
+}"#,
+    );
+    repo.write(
+        "live/markers/terragrunt.hcl",
+        r#"terraform {
+  source = "."
+}
+include "shared" {
+  path = "${get_repo_root()}/common.hcl"
+}"#,
+    );
+    repo.write(
+        "common.hcl",
+        r#"locals {
+  selected = mark_as_read("../../shared/special")
+  configs = mark_glob_as_read("${get_repo_root()}/shared/rules/**/*.json")
+  scoped = mark_glob_as_read("--terragrunt-boundary=../../shared", "../../shared/scoped/*.yaml")
+}"#,
+    );
+    repo.write(
+        "live/ignored/terragrunt.hcl",
+        r#"terraform {
+  source = "../../modules/ignored"
+}
+inputs = {
+  url = "https://example.com/shared/policy.json"
+  note = "see ../../shared/policy.json"
+  label = "shared"
+  outside = "../../../../outside"
+}"#,
+    );
+    repo.write(
+        "modules/ignored/main.tf",
+        r#"module "remote" {
+  source = "acme/service/cloud"
+}
+locals {
+  image = "registry.example.com/owner/tool:latest"
+  unknown = "${path.module}/${var.runtime}"
+  # file("../../shared/policy.json")
+}"#,
+    );
+    for f in [
+        "shared/plugins.v2/a/extension",
+        "shared/policy.json",
+        "shared/info",
+        "shared/sha",
+        "shared/specs/a.yaml",
+        "shared/specs/sub/b.yaml",
+        "shared/config.tftpl",
+        "shared/start",
+        "modules/assets/NOTICE",
+        "shared/blob",
+        "shared/special",
+        "shared/rules/team/rule.json",
+        "modules/ignored/acme/service/cloud/manifest",
+        "modules/ignored/unrelated",
+        "live/ignored/shared/file",
+        "shared/unrelated",
+    ] {
+        repo.write(f, "initial");
+    }
+    repo.commit();
+    repo.git(&["branch", "-f", "base"]);
+    repo
+}
+
+#[test]
+fn terragrunt_inputs_and_terraform_functions_watch_files_and_directories() {
+    let repo = path_repo();
+    for file in [
+        "shared/plugins.v2/a/extension",
+        "shared/policy.json",
+        "shared/info",
+        "shared/sha",
+        "shared/specs/a.yaml",
+        "shared/config.tftpl",
+        "shared/start",
+        "modules/assets/NOTICE",
+        "shared/blob",
+        "modules/assets/renderer/main.tf",
+    ] {
+        repo.git(&["branch", "-f", "base"]);
+        if file.ends_with(".tf") {
+            let path = repo.0.path().join(file);
+            repo.write(file, &format!("{}\n# edited", fs::read_to_string(path).unwrap()));
+        } else {
+            repo.write(file, "edited");
+        }
+        repo.commit();
+        repo.check(&[DIRECT], &["assets"]);
+    }
+    repo.git(&["branch", "-f", "base"]);
+    repo.git(&["rm", "-qr", "shared/plugins.v2", "shared/start"]);
+    repo.commit();
+    repo.check(&[COMPARE, DIRECT], &["assets"]);
+}
+
+#[test]
+fn explicit_terragrunt_reads_honor_unit_relative_paths_and_globs() {
+    let repo = path_repo();
+    for file in [
+        "shared/special",
+        "shared/rules/team/rule.json",
+        "shared/rules/new/team/brand-new.json",
+        "shared/scoped/new.yaml",
+    ] {
+        repo.git(&["branch", "-f", "base"]);
+        repo.write(file, "changed");
+        repo.commit();
+        repo.check(&[COMPARE], &["markers"]);
+    }
+}
+
+#[test]
+fn non_paths_registry_sources_and_nonmatching_files_do_not_trigger_units() {
+    let repo = path_repo();
+    for file in [
+        "shared/unrelated",
+        "shared/specs/sub/b.yaml",
+        "shared/specs/notes.txt",
+        "shared/rules/team/other.yaml",
+        "shared/rules/top.json",
+        "shared/scoped/deep/other.yaml",
+    ] {
+        repo.write(file, "changed");
+    }
+    repo.commit();
+    repo.check(&[], &[]);
+    repo.check(&[COMPARE], &[]);
+    let out = Command::new(env!("CARGO_BIN_EXE_terragrunt-dag"))
+        .current_dir(repo.0.path())
+        .args(["live", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let json = String::from_utf8(out.stdout).unwrap();
+    assert!(!json.contains("acme/service/cloud"), "{json}");
+    assert!(!json.contains("modules/ignored/**/*"), "{json}");
+    assert!(!json.contains("outside"), "{json}");
+    assert!(!json.contains("example.com"), "{json}");
+}
+
+#[test]
+fn extensionless_files_are_exact_watches_in_ci_outputs() {
+    let repo = path_repo();
+    for format in ["atlantis", "digger"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_terragrunt-dag"))
+            .current_dir(repo.0.path())
+            .args(["live", "--format", format])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let yaml = String::from_utf8(out.stdout).unwrap();
+        assert!(yaml.contains("../../shared/start"), "{yaml}");
+        assert!(!yaml.contains("../../shared/start/"), "{yaml}");
+        assert!(yaml.contains("../../shared/plugins.v2/**/*"), "{yaml}");
+    }
+}
+
+#[test]
+fn shared_modules_watch_only_the_paths_passed_to_each_unit() {
+    let repo = Repo::new(
+        r#"
+unit "first" {
+  source = "../modules/config"
+  path = "first"
+  values = { assets = { policies = ["${get_repo_root()}/shared/first.json"] } }
+}
+unit "second" {
+  source = "../modules/config"
+  path = "second"
+  values = { assets = { policies = ["${get_repo_root()}/shared/second.json"] } }
+}
+"#,
+    );
+    repo.write("modules/config/terragrunt.hcl", "terraform {\n source = \".\"\n}\ninputs = values\n");
+    repo.write("shared/first.json", "{}");
+    repo.write("shared/second.json", "{}");
+    repo.commit();
+    repo.git(&["branch", "-f", "base"]);
+    repo.write("shared/second.json", "[]");
+    repo.commit();
+    repo.check(&[DIRECT], &["second"]);
+    repo.check(&[DIRECT, COMPARE], &["second"]);
+}

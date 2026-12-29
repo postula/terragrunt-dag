@@ -627,7 +627,7 @@ fn build_synthetic_project(
             } else {
                 let mut watch_files = base_watches();
                 if let Some(root) = crate::resolver::find_repo_root(unit_dir) {
-                    cache.charts.module_watches(source_module, &root, &[], &mut watch_files);
+                    cache.paths.module_watches(source_module, &root, &[], &mut watch_files);
                 }
                 return Project {
                     name: derive_project_name(unit_dir),

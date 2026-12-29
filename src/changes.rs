@@ -142,7 +142,7 @@ impl WatchMatcher {
                 return WatchMatcher::Glob(pattern);
             }
         }
-        if crate::output::looks_like_directory(watch) {
+        if crate::output::looks_like_directory(watch) && !watch.is_file() {
             WatchMatcher::Dir(PathBuf::from(raw))
         } else {
             WatchMatcher::Exact(PathBuf::from(raw))
@@ -151,7 +151,13 @@ impl WatchMatcher {
 
     fn matches(&self, path: &Path) -> bool {
         match self {
-            WatchMatcher::Glob(pattern) => pattern.matches_path(path),
+            WatchMatcher::Glob(pattern) => pattern.matches_path_with(
+                path,
+                glob::MatchOptions {
+                    require_literal_separator: true,
+                    ..glob::MatchOptions::new()
+                },
+            ),
             WatchMatcher::Dir(dir) => path.starts_with(dir),
             WatchMatcher::Exact(file) => path == file,
         }

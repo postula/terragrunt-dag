@@ -111,26 +111,48 @@ jobs:
 
 `dependencies` and `layer` let callers chain layered jobs via `needs:` instead of per-step `if:` filtering. `--base-ref` requires `git` on PATH (standard in CI); by default a Git failure warns on stderr and marks all units unchanged. Use `--max-layers <N>` to fail-fast when the DAG exceeds the number of layer-jobs your workflow has hardcoded.
 
-### Watching local Helm charts
+### Watching local files and directories
 
-A scan of `live/` also watches referenced charts elsewhere in the same Git
-repository. For example, a unit sourcing `modules/web` can use this Terraform
-resource in that module.
+Scanning `live/` also picks up paths to other parts of the same Git repository.
+For example, a unit sourcing `modules/web` can reference both a local Helm chart
+and a policy file in its Terraform configuration.
 
 ```hcl
 resource "helm_release" "web" {
   name  = "web"
   chart = "${path.module}/../../charts/web"
 }
+
+locals {
+  policy = jsondecode(file("${path.root}/../../policies/web.json"))
+}
 ```
 
-Editing `charts/web/templates/service.yaml` selects that unit and its dependents.
-This works with or without `--compare-stack-values`. The CLI follows local
-Terraform child modules, resolves literal and `path.module` chart paths, and
-recognizes directory paths in Terragrunt inputs by their `Chart.yaml` file.
-It watches the whole chart directory, including templates and values files.
-Remote charts and paths that require evaluating arbitrary Terraform expressions
-are outside this static analysis.
+Editing any file under `charts/web/` or the specific file `policies/web.json`
+selects this unit and its dependents. Editing a sibling policy leaves it alone.
+These watches work with or without `--compare-stack-values`.
+
+- The CLI follows local Terraform child modules. It resolves static strings,
+  [Terraform module paths](https://developer.hashicorp.com/terraform/language/expressions/references#filesystem-and-workspace-info),
+  Terragrunt directory helpers such as `get_repo_root()` and `get_terragrunt_dir()`,
+  and paths passed through stack values.
+- A path-like string in a nested input or local can refer to an existing file
+  or directory. The Git diff also supplies paths removed or renamed by a change.
+  Directories are watched recursively. File extensions and `Chart.yaml` are optional.
+- File arguments count even without a slash, including `file`, `filebase64`,
+  `fileexists`, file hashes, `templatefile`, `read_terragrunt_config`,
+  `read_tfvars_file` and `sops_decrypt_file`.
+- [`fileset`](https://developer.hashicorp.com/terraform/language/functions/fileset)
+  uses its directory and literal pattern. For an explicit dependency in Terragrunt,
+  use [`mark_as_read`](https://docs.terragrunt.com/reference/hcl/functions/mark_as_read/)
+  or [`mark_glob_as_read`](https://docs.terragrunt.com/reference/hcl/functions/mark_glob_as_read/).
+  In a Terragrunt read marker, `config/**/*.yaml` requires a subdirectory.
+  The same pattern in Terraform `fileset` includes files directly in `config/`.
+  Brace alternatives broaden the watch to the enclosing directory.
+
+Detection is static. The CLI does not download modules or run commands to
+resolve paths. Remote sources and paths that depend on runtime values can
+require an explicit watch.
 
 ### Comparing stack inputs
 

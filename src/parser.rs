@@ -97,21 +97,16 @@ pub struct TerragruntConfig {
 
 /// Parse a terragrunt.hcl file
 pub fn parse_terragrunt_file(path: &camino::Utf8Path) -> Result<TerragruntConfig, ParseError> {
-    parse_with_inputs(path, &mut Vec::new())
+    parse_with_references(path).map(|(config, _)| config)
 }
 
-pub(crate) fn parse_with_inputs(
+pub(crate) fn parse_with_references(
     path: &camino::Utf8Path,
-    inputs: &mut Vec<PathExpr>,
-) -> Result<TerragruntConfig, ParseError> {
+) -> Result<(TerragruntConfig, Vec<crate::local_paths::Reference>), ParseError> {
     let content = std::fs::read_to_string(path)?;
     let body: hcl::Body = hcl::from_str(&content).map_err(|e| ParseError::HclError(e.to_string()))?;
 
     let mut config = TerragruntConfig::default();
-
-    for attr in body.attributes().filter(|a| a.key() == "inputs") {
-        crate::charts::input_paths(attr.expr(), inputs);
-    }
 
     // Extract dependency blocks
     for block in body.blocks() {
@@ -147,7 +142,7 @@ pub(crate) fn parse_with_inputs(
         }
     }
 
-    Ok(config)
+    Ok((config, crate::local_paths::collect(&body)))
 }
 
 /// Extract a dependency block into ExtractedDep
@@ -411,7 +406,8 @@ pub(crate) fn extract_path_expr(expr: &hcl::Expression) -> PathExpr {
                     });
                     PathExpr::FindInParentFolders(arg)
                 }
-                "get_repo_root" => PathExpr::GetRepoRoot,
+                // Both resolve to the Git root when used as a path from the unit.
+                "get_repo_root" | "get_path_to_repo_root" => PathExpr::GetRepoRoot,
                 "get_terragrunt_dir" => PathExpr::GetTerragruntDir,
                 "get_parent_terragrunt_dir" => PathExpr::GetParentTerragruntDir,
                 "path_relative_to_include" => PathExpr::PathRelativeToInclude,
