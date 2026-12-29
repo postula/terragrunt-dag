@@ -250,6 +250,13 @@ impl ResolveContext {
                         PathExpr::Literal(s) => {
                             result.push_str(s);
                         }
+                        PathExpr::ValuesRef(keys) => {
+                            let Some(fragment) = self.values.as_ref().and_then(|v| lookup_values_string(v, keys))
+                            else {
+                                return vec![];
+                            };
+                            result.push_str(&fragment);
+                        }
                         // Raw HCL expressions evaluate to a string fragment
                         // (e.g. `${local.unseal_type}` → "gcp"). Splice the
                         // raw string in without re-resolving as a path.
@@ -272,8 +279,7 @@ impl ResolveContext {
                 }
 
                 // Parse the concatenated result as a path and normalize it
-                let path = Utf8PathBuf::from(result);
-                vec![normalize_path(&path)]
+                vec![normalize_path(&self.config_dir.join(result))]
             }
 
             PathExpr::Conditional {
@@ -306,6 +312,25 @@ impl ResolveContext {
                 vec![]
             }
         }
+    }
+
+    pub(crate) fn dependency_paths(&self, path: &PathExpr) -> Option<Vec<Utf8PathBuf>> {
+        // An empty computed list is a valid result, distinct from an evaluation failure.
+        if let PathExpr::HclExpr(expr) = path {
+            let empty = hcl::Value::Object(hcl::Map::new());
+            let ctx = crate::hcl_eval::build_context(
+                self.values.as_ref().unwrap_or(&empty),
+                self.locals.as_ref().unwrap_or(&empty),
+                self,
+            );
+            let value = crate::hcl_eval::evaluate_expression_with_ctx(expr, &ctx, self).ok()?;
+            if let hcl::Value::Array(items) = value {
+                return items.iter().map(|item| Some(normalize_path(&self.config_dir.join(item.as_str()?)))).collect();
+            }
+            return Some(vec![normalize_path(&self.config_dir.join(value.as_str()?))]);
+        }
+        let paths = self.resolve_all(path);
+        (!paths.is_empty()).then_some(paths)
     }
 
     /// Evaluate a raw HCL expression and, on success, feed the resulting

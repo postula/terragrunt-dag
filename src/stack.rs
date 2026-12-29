@@ -440,7 +440,7 @@ fn expand_stack_file(
         } else {
             let evaluated =
                 evaluate_unit_values(unit, &outer_values_for_stack, &stack_locals, stack_file, &resolve_ctx);
-            if resolve_ctx.comparing && unit.values_expr.is_some() && evaluated.is_none() {
+            if unit.values_expr.is_some() && evaluated.is_none() {
                 state.eval_report.borrow_mut().values_failures += 1;
             }
             evaluated.or_else(|| Some(outer_values_for_stack.clone()))
@@ -686,12 +686,13 @@ fn evaluate_unit_values(
     let ctx = build_context(outer_values, locals, resolve_ctx);
     match evaluate_expression_with_ctx(expr, &ctx, resolve_ctx) {
         Ok(value) => Some(value),
-        Err(err) => {
-            eprintln!(
-                "Warning: could not evaluate values for unit '{}' in {}: {}; dependency edges skipped",
-                unit.path, stack_file, err
-            );
-            None
+        Err(_) => {
+            eprintln!("Warning: could not evaluate all values for unit '{}' in {}", unit.path, stack_file);
+            if resolve_ctx.options.strict || resolve_ctx.comparing {
+                None
+            } else {
+                crate::hcl_eval::partial_object(expr, &ctx, resolve_ctx)
+            }
         }
     }
 }
