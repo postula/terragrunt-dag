@@ -111,6 +111,27 @@ jobs:
 
 `dependencies` and `layer` let callers chain layered jobs via `needs:` instead of per-step `if:` filtering. `--base-ref` requires `git` on PATH (standard in CI); by default a Git failure warns on stderr and marks all units unchanged. Use `--max-layers <N>` to fail-fast when the DAG exceeds the number of layer-jobs your workflow has hardcoded.
 
+### Watching local Helm charts
+
+A scan of `live/` also watches referenced charts elsewhere in the same Git
+repository. For example, a unit sourcing `modules/web` can use this Terraform
+resource in that module.
+
+```hcl
+resource "helm_release" "web" {
+  name  = "web"
+  chart = "${path.module}/../../charts/web"
+}
+```
+
+Editing `charts/web/templates/service.yaml` selects that unit and its dependents.
+This works with or without `--compare-stack-values`. The CLI follows local
+Terraform child modules, resolves literal and `path.module` chart paths, and
+recognizes directory paths in Terragrunt inputs by their `Chart.yaml` file.
+It watches the whole chart directory, including templates and values files.
+Remote charts and paths that require evaluating arbitrary Terraform expressions
+are outside this static analysis.
+
 ### Comparing stack inputs
 
 By default, editing a stack file selects every unit beneath it. To narrow that

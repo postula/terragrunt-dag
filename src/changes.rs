@@ -25,10 +25,8 @@ pub fn diff_against(base_ref: &str, repo_root: &Path) -> std::io::Result<HashSet
         .arg("-C")
         .arg(repo_root)
         .arg("diff")
-        .arg("--name-only")
+        .args(["--name-only", "--no-renames", "-z", "--end-of-options"])
         .arg(format!("{base_ref}...HEAD"))
-        // `--` terminates option parsing so a malicious base_ref (e.g.
-        // `--upload-pack=evil`) cannot be interpreted as a git option.
         .arg("--")
         .output()?;
 
@@ -37,7 +35,7 @@ pub fn diff_against(base_ref: &str, repo_root: &Path) -> std::io::Result<HashSet
     }
 
     let mut set = HashSet::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in String::from_utf8_lossy(&output.stdout).split_terminator('\0') {
         if line.is_empty() {
             continue;
         }

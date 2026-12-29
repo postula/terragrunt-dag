@@ -38,13 +38,17 @@ pub fn expand_against(
     cache: &ParseCache,
     options: ResolveOptions,
 ) -> io::Result<(ExpandedDiscovery, Option<HashSet<PathBuf>>)> {
+    let diff = diff(root, base_ref);
+    if let Ok((_, _, files)) = &diff {
+        cache.set_changed_files(files);
+    }
     let mut head = Snapshot::default();
     let expanded = expand_inner(files.units, &files.stack_files, cache, options, Some(&mut head));
     if head.incomplete || expanded.eval_report.source_path_failures > 0 {
         return Err(Error::other("cannot enumerate HEAD stack declarations for --compare-stack-values"));
     }
     let comparison = if !head.failed && expanded.eval_report.is_empty() {
-        compare(root, base_ref, head, options)
+        diff.and_then(|(repo, base, paths)| compare(root, &repo, &base, paths, head, options))
     } else {
         Err(Error::other("HEAD stack evaluation failed"))
     };
@@ -69,7 +73,7 @@ fn git(repo: &Utf8Path, args: &[&str], index: Option<&Utf8Path>) -> io::Result<S
     String::from_utf8(output.stdout).map_err(Error::other)
 }
 
-fn compare(root: &Utf8Path, base_ref: &str, head: Snapshot, options: ResolveOptions) -> io::Result<HashSet<PathBuf>> {
+fn diff(root: &Utf8Path, base_ref: &str) -> io::Result<(Utf8PathBuf, String, HashSet<PathBuf>)> {
     let repo = Utf8PathBuf::from_path_buf(git_toplevel(root.as_std_path())?)
         .map_err(|_| Error::other("non-UTF-8 Git root"))?;
     // The evaluator reads the working tree. A tracked edit can mask a change
@@ -83,7 +87,18 @@ fn compare(root: &Utf8Path, base_ref: &str, head: Snapshot, options: ResolveOpti
         return Err(Error::other("expected exactly one merge base"));
     }
     let paths = git(&repo, &["diff", "--name-only", "--no-renames", "-z", base, "HEAD", "--"], None)?;
-    let mut changed: HashSet<_> = paths.split_terminator('\0').map(|p| repo.join(p).into_std_path_buf()).collect();
+    let changed = paths.split_terminator('\0').map(|p| repo.join(p).into_std_path_buf()).collect();
+    Ok((repo, base.to_owned(), changed))
+}
+
+fn compare(
+    root: &Utf8Path,
+    repo: &Utf8Path,
+    base: &str,
+    mut changed: HashSet<PathBuf>,
+    head: Snapshot,
+    options: ResolveOptions,
+) -> io::Result<HashSet<PathBuf>> {
     if head.leaves.is_empty() {
         return Ok(changed);
     }
@@ -97,11 +112,11 @@ fn compare(root: &Utf8Path, base_ref: &str, head: Snapshot, options: ResolveOpti
     let index = temp.join("index");
     let tree = temp.join("tree");
     std::fs::create_dir(&tree)?;
-    git(&repo, &["read-tree", "--no-sparse-checkout", base], Some(&index))?;
-    git(&repo, &["checkout-index", "--all", &format!("--prefix={tree}/")], Some(&index))?;
+    git(repo, &["read-tree", "--no-sparse-checkout", base], Some(&index))?;
+    git(repo, &["checkout-index", "--all", &format!("--prefix={tree}/")], Some(&index))?;
     // The HCL resolver uses this marker for get_repo_root().
     std::fs::create_dir(tree.join(".git"))?;
-    let scan = tree.join(root.strip_prefix(&repo).map_err(Error::other)?);
+    let scan = tree.join(root.strip_prefix(repo).map_err(Error::other)?);
     let mut previous = Snapshot::default();
     if scan.try_exists()? {
         let files = discover_files(&scan)?;
@@ -112,10 +127,10 @@ fn compare(root: &Utf8Path, base_ref: &str, head: Snapshot, options: ResolveOpti
     }
 
     for (dir, (source, values)) in head.leaves {
-        let key = tree.join(dir.strip_prefix(&repo).map_err(Error::other)?);
+        let key = tree.join(dir.strip_prefix(repo).map_err(Error::other)?);
         if let Some((old_source, mut old_values)) = previous.leaves.remove(&key) {
             if let Some(value) = &mut old_values {
-                relocate(value, &tree, &repo);
+                relocate(value, &tree, repo);
             }
             if source == repo.join(old_source.strip_prefix(&tree).map_err(Error::other)?)
                 && reads::unchanged(&key, &old_source, &old_values, &dir, &source, &values)
