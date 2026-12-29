@@ -200,6 +200,13 @@ lack values. Ordinary scans retain independent object fields where possible.
 For example, a literal dependency can still resolve when a sibling field
 needs a runtime lookup. Strict scans and saved plans reject unresolved
 dependency paths. A matrix scan stops if it cannot enumerate a stack.
+Use `--strict` for JSON, YAML, Atlantis or Digger when a partial graph is
+unacceptable. Their default remains best-effort with warnings.
+
+A dependency with `enabled = false` contributes no edge. The scanner can
+also prove some conditions false using unit values, locals and literal locals
+from repository-local HCL configuration reads. Unknown conditions retain
+the edge. Runtime functions never run during discovery.
 
 If CI already [generates the stack](https://docs.terragrunt.com/reference/cli/commands/stack/generate/),
 use its resolved values. See the [nested example](examples/generated-values/README.md)

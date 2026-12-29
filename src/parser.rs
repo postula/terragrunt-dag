@@ -142,12 +142,20 @@ pub(crate) fn parse_with_references(
         }
     }
 
-    let locals = if config.deps.iter().any(|d| d.kind == DependencyKind::Project) {
-        body.blocks().filter(|b| b.identifier() == "locals").cloned().map(hcl::Structure::Block).collect()
-    } else {
-        hcl::Body::default()
-    };
-    Ok((config, crate::local_paths::collect(&body), locals))
+    let bindings = body
+        .blocks()
+        .filter(|block| {
+            block.identifier() == "locals"
+                || (block.identifier() == "dependency"
+                    && block
+                        .body()
+                        .attributes()
+                        .any(|a| a.key() == "enabled" && !matches!(a.expr(), hcl::Expression::Bool(_))))
+        })
+        .cloned()
+        .map(hcl::Structure::Block)
+        .collect();
+    Ok((config, crate::local_paths::collect(&body), bindings))
 }
 
 /// Extract a dependency block into ExtractedDep
@@ -377,13 +385,16 @@ fn extract_file_functions_from_expr(expr: &hcl::Expression, deps: &mut Vec<Extra
             }
         }
 
+        hcl::Expression::Traversal(traversal) => {
+            extract_file_functions_from_expr(&traversal.expr, deps);
+        }
+
         // Leaf expressions - no recursion needed
         hcl::Expression::Null
         | hcl::Expression::Bool(_)
         | hcl::Expression::Number(_)
         | hcl::Expression::String(_)
         | hcl::Expression::Variable(_)
-        | hcl::Expression::Traversal(_)
         | hcl::Expression::TemplateExpr(_) => {
             // No nested expressions to extract
         }

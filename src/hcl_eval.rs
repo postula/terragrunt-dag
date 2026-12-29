@@ -17,6 +17,12 @@ use hcl::eval::{Context, Evaluate, FuncDef, ParamType};
 use crate::resolver::{FileIoSeen, ResolveContext};
 use crate::stack::EvalReport;
 
+/// Literal inputs from the unit's own declared configuration reads.
+pub(crate) struct UnitInputs {
+    pub dir: Utf8PathBuf,
+    pub configs: std::collections::HashMap<Utf8PathBuf, Value>,
+}
+
 /// Per-thread ambient state consulted by the registered HCL `fn` stubs.
 ///
 /// `hcl-rs` requires bare `fn` pointers for `FuncDef`, so we cannot capture
@@ -25,6 +31,7 @@ use crate::stack::EvalReport;
 /// [`with_ambient`].
 #[derive(Default)]
 struct AmbientState {
+    unit: Option<Rc<UnitInputs>>,
     repo_root: Option<String>,
     config_dir: Option<String>,
     parent_dir: Option<String>,
@@ -54,6 +61,7 @@ fn with_ambient<R, F: FnOnce() -> R>(state: AmbientState, f: F) -> R {
 
 fn snapshot_from(resolve_ctx: &ResolveContext) -> AmbientState {
     AmbientState {
+        unit: resolve_ctx.unit.clone(),
         repo_root: resolve_ctx.repo_root().map(|p| p.to_string()),
         config_dir: Some(resolve_ctx.config_dir.to_string()),
         parent_dir: resolve_ctx.parent_dir.as_ref().map(|p| p.to_string()),
@@ -169,6 +177,7 @@ fn register_terragrunt_stubs(ctx: &mut Context<'_>) {
     // without aborting evaluation. They consult thread-local ambient state
     // staged by `with_ambient` so each evaluation sees the active
     // resolver's directories.
+    ctx.declare_func("path_relative_to_include", FuncDef::builder().build(relative_to_include));
     ctx.declare_func("get_repo_root", FuncDef::builder().build(get_repo_root_func));
     ctx.declare_func("get_terragrunt_dir", FuncDef::builder().build(get_terragrunt_dir_func));
     ctx.declare_func("get_parent_terragrunt_dir", FuncDef::builder().build(get_parent_terragrunt_dir_func));
@@ -289,8 +298,26 @@ fn file_stub(_args: hcl::eval::FuncArgs) -> Result<Value, String> {
     file_io_stub_string_impl("file")
 }
 
-fn find_in_parent_folders_stub(_args: hcl::eval::FuncArgs) -> Result<Value, String> {
-    file_io_stub_string_impl("find_in_parent_folders")
+fn unit_inputs() -> Option<Rc<UnitInputs>> {
+    AMBIENT.with(|cell| cell.borrow().unit.clone())
+}
+
+fn relative_to_include(_args: hcl::eval::FuncArgs) -> Result<Value, String> {
+    let dir = Utf8PathBuf::from(ambient_config_dir());
+    let unit = unit_inputs().filter(|unit| unit.dir != dir).ok_or("unknown include")?;
+    Ok(Value::String(crate::output::compute_relative_path(&dir, &unit.dir)))
+}
+
+fn find_in_parent_folders_stub(args: hcl::eval::FuncArgs) -> Result<Value, String> {
+    let Some(unit) = unit_inputs() else {
+        return file_io_stub_string_impl("find_in_parent_folders");
+    };
+    let args = args.into_values();
+    let name = args.first().and_then(Value::as_str).unwrap_or("terragrunt.hcl");
+    crate::resolver::find_in_parent_folders(&unit.dir, name)
+        .map(|p| Value::String(p.into_string()))
+        .or_else(|| args.get(1).cloned())
+        .ok_or_else(|| "missing parent file".into())
 }
 
 fn run_cmd_stub(_args: hcl::eval::FuncArgs) -> Result<Value, String> {
@@ -313,8 +340,12 @@ fn yamldecode_stub(_args: hcl::eval::FuncArgs) -> Result<Value, String> {
     file_io_stub_object_impl("yamldecode")
 }
 
-fn read_terragrunt_config_stub(_args: hcl::eval::FuncArgs) -> Result<Value, String> {
-    file_io_stub_object_impl("read_terragrunt_config")
+fn read_terragrunt_config_stub(args: hcl::eval::FuncArgs) -> Result<Value, String> {
+    let Some(unit) = unit_inputs() else {
+        return file_io_stub_object_impl("read_terragrunt_config");
+    };
+    let file = Utf8PathBuf::from(ambient_config_dir()).join(args[0].as_str().ok_or("invalid path")?);
+    unit.configs.get(&crate::resolver::normalize_path(&file)).cloned().ok_or_else(|| "unknown configuration".into())
 }
 
 fn read_tfvars_file_stub(_args: hcl::eval::FuncArgs) -> Result<Value, String> {
@@ -334,6 +365,9 @@ fn get_parent_terragrunt_dir_func(_args: hcl::eval::FuncArgs) -> Result<Value, S
 }
 
 fn false_func(_args: hcl::eval::FuncArgs) -> Result<Value, String> {
+    if unit_inputs().is_some() {
+        return Err("unknown file existence".into());
+    }
     if AMBIENT.with(|cell| cell.borrow().comparing) {
         record_file_io_failure("fileexists");
     }
@@ -517,6 +551,10 @@ fn format_func(args: hcl::eval::FuncArgs) -> Result<Value, String> {
         _ => return Err("format: first argument must be a string".to_string()),
     };
 
+    format_string(&fmt, iter).map(Value::String)
+}
+
+pub(crate) fn format_string(fmt: &str, mut iter: impl Iterator<Item = Value>) -> Result<String, String> {
     let mut out = String::new();
     let mut chars = fmt.chars().peekable();
     while let Some(c) = chars.next() {
@@ -535,7 +573,7 @@ fn format_func(args: hcl::eval::FuncArgs) -> Result<Value, String> {
         }
     }
 
-    Ok(Value::String(out))
+    Ok(out)
 }
 
 fn try_func(args: hcl::eval::FuncArgs) -> Result<Value, String> {
@@ -956,6 +994,23 @@ pub(crate) fn partial_object(expr: &hcl::Expression, ctx: &Context<'_>, resolve:
 /// resolve are silently dropped — callers depending on them surface
 /// downstream errors.
 pub fn evaluate_locals(body: &hcl::Body, values: &Value, resolve_ctx: &ResolveContext) -> Result<Value, String> {
+    resolve_locals(body, resolve_ctx, |expr, locals, recover| {
+        let ctx = build_context(values, locals, resolve_ctx);
+        evaluate_expression_with_ctx(expr, &ctx, resolve_ctx).ok().or_else(|| {
+            if recover {
+                partial_object(expr, &ctx, resolve_ctx)
+            } else {
+                None
+            }
+        })
+    })
+}
+
+fn resolve_locals(
+    body: &hcl::Body,
+    resolve_ctx: &ResolveContext,
+    mut evaluate: impl FnMut(&hcl::Expression, &Value, bool) -> Option<Value>,
+) -> Result<Value, String> {
     let mut pending: Vec<(String, &hcl::Expression)> = Vec::new();
     for block in body.blocks() {
         if block.identifier() != "locals" {
@@ -971,14 +1026,7 @@ pub fn evaluate_locals(body: &hcl::Body, values: &Value, resolve_ctx: &ResolveCo
     while !pending.is_empty() {
         let before = pending.len();
         pending.retain(|(key, expr)| {
-            let ctx = build_context(values, &Value::Object(locals_obj.clone()), resolve_ctx);
-            let value = evaluate_expression_with_ctx(expr, &ctx, resolve_ctx).ok().or_else(|| {
-                if recover {
-                    partial_object(expr, &ctx, resolve_ctx)
-                } else {
-                    None
-                }
-            });
+            let value = evaluate(expr, &Value::Object(locals_obj.clone()), recover);
             if let Some(value) = value {
                 locals_obj.insert(key.clone(), value);
                 false
@@ -997,6 +1045,70 @@ pub fn evaluate_locals(body: &hcl::Body, values: &Value, resolve_ctx: &ResolveCo
         }
     }
     Ok(Value::Object(locals_obj))
+}
+
+// A stub result or a lazy try fallback cannot prove that a dependency is disabled.
+// Evaluate guards with only known inputs and eager, deterministic functions.
+pub(crate) fn disabled_dependencies<'a>(
+    bindings: &'a hcl::Body,
+    resolve: &ResolveContext,
+) -> std::collections::HashSet<&'a str> {
+    let guards = bindings.blocks().filter(|b| b.identifier() == "dependency").filter_map(|b| {
+        let name = b.labels().first()?.as_str();
+        let guard = b.body().attributes().find(|a| a.key() == "enabled")?.expr();
+        Some((name, guard))
+    });
+    if !bindings.blocks().any(|b| b.identifier() == "dependency") {
+        return Default::default();
+    }
+    let mut ctx = Context::new();
+    if let Some(values) = &resolve.values {
+        ctx.declare_var("values", values.clone());
+    }
+    // A missing key in a partial configuration may still exist at runtime.
+    ctx.declare_func(
+        "lookup",
+        FuncDef::builder()
+            .param(ParamType::Object(Box::new(ParamType::Any)))
+            .param(ParamType::String)
+            .param(ParamType::Any)
+            .build(|args| {
+                args[0]
+                    .as_object()
+                    .and_then(|map| map.get(args[1].as_str()?))
+                    .cloned()
+                    .ok_or_else(|| "unknown key".into())
+            }),
+    );
+    ctx.declare_func(
+        "find_in_parent_folders",
+        FuncDef::builder().variadic_param(ParamType::String).build(find_in_parent_folders_stub),
+    );
+    ctx.declare_func(
+        "read_terragrunt_config",
+        FuncDef::builder().param(ParamType::String).build(read_terragrunt_config_stub),
+    );
+    with_ambient(snapshot_from(resolve), || {
+        let locals = resolve_locals(bindings, resolve, |expr, locals, _| {
+            ctx.declare_var("local", locals.clone());
+            expr.evaluate(&ctx).ok()
+        });
+        if let Ok(locals) = locals {
+            ctx.declare_var("local", locals);
+        }
+        guards.filter_map(|(name, expr)| definitely_false(expr, &ctx).then_some(name)).collect()
+    })
+}
+
+fn definitely_false(expr: &hcl::Expression, ctx: &Context<'_>) -> bool {
+    // Either conjunct can establish false even when the other is unknown.
+    if let hcl::Expression::Operation(op) = expr
+        && let hcl::Operation::Binary(binary) = op.as_ref()
+        && binary.operator == hcl::expr::BinaryOperator::And
+    {
+        return definitely_false(&binary.lhs_expr, ctx) || definitely_false(&binary.rhs_expr, ctx);
+    }
+    matches!(expr.evaluate(ctx), Ok(Value::Bool(false)))
 }
 
 #[cfg(test)]

@@ -561,7 +561,7 @@ fn to_watch_pattern(relative_path: String, watch: &camino::Utf8Path) -> String {
 
 /// Compute relative path from one directory to another file/directory.
 /// Returns a path that, when resolved from `from_dir`, reaches `to_path`.
-fn compute_relative_path(from_dir: &camino::Utf8Path, to_path: &camino::Utf8Path) -> String {
+pub(crate) fn compute_relative_path(from_dir: &camino::Utf8Path, to_path: &camino::Utf8Path) -> String {
     // Try to find common ancestor and compute relative path
     let from_components: Vec<_> = from_dir.components().collect();
     let to_components: Vec<_> = to_path.components().collect();
