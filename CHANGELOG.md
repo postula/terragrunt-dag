@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Refreshed compatible Rust dependencies while retaining Rust 1.91.1 support.
+- Switched YAML serialization to `yaml_serde` to remove the unmaintained
+  `unsafe-libyaml` dependency ([RUSTSEC-2024-0449](https://rustsec.org/advisories/RUSTSEC-2024-0449.html)).
+  For library callers, `Output::to_yaml` and `OutputError::YamlError` now
+  expose `yaml_serde::Error`.
 - The new subcommand names are reserved. To scan a directory named `report`,
   `seal-plans` or `apply-plans`, prefix its name with `./`.
 
