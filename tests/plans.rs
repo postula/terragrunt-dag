@@ -272,3 +272,26 @@ fn malformed_stack_or_unresolved_dependency_cannot_be_sealed_or_claimed() {
     fixture.rejected(fixture.command("seal-plans").args(["--ttl-seconds", "600"]));
     assert!(!fixture.dir.join("bundle/manifest.json").exists());
 }
+
+#[test]
+fn verification_returns_the_manifest_and_leaves_the_approval_unclaimed() {
+    let fixture = Fixture::new();
+    let digest = fixture.seal();
+    let verify = |digest: &str| {
+        let mut cmd = fixture.command("verify-plans");
+        cmd.args(["--digest", digest]);
+        cmd
+    };
+    let output = verify(&digest).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let manifest: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(manifest["units"].as_array().unwrap().len(), 4);
+    assert!(!fixture.dir.join("calls").exists());
+
+    fixture.rejected(&mut verify(&"0".repeat(64)));
+    fixture.rejected(verify(&digest).args(["--exclude", "a"]));
+    fs::write(fixture.dir.join("bundle/b/plan.bin"), "tampered").unwrap();
+    fixture.rejected(&mut verify(&digest));
+    fs::write(fixture.dir.join("bundle/b/plan.bin"), "plan-b").unwrap();
+    assert!(fixture.apply(&digest).output().unwrap().status.success());
+}
