@@ -39,9 +39,14 @@ struct Cli {
     #[arg(short, long, global = true)]
     verbose: bool,
 
-    /// Filter projects by glob pattern (e.g., 'prod/*', '**/vpc')
-    #[arg(long, global = true)]
-    filter: Option<String>,
+    /// Filter projects by glob pattern (e.g., 'prod/*', '**/vpc'). Repeat to select more
+    #[arg(long, global = true, value_name = "PATTERN")]
+    filter: Vec<String>,
+
+    /// Drop projects by glob pattern after checking the complete graph. Repeatable.
+    /// With --format gha, dependents of an excluded change are still selected
+    #[arg(long, global = true, value_name = "PATTERN")]
+    exclude: Vec<String>,
 
     /// Base directory for relative paths in output (defaults to root)
     #[arg(long, global = true)]
@@ -126,6 +131,21 @@ struct Cli {
     /// carry a `units` list instead of a scalar `working-directory`.
     #[arg(long, global = true, default_value_t = 1)]
     units_per_job: u32,
+
+    /// For --format gha: ignore layers and pack units across the whole selection.
+    /// Plans only read state, so they need no ordering. Do not use it to apply
+    #[arg(long, global = true)]
+    flat: bool,
+
+    /// For --flat: grow cells beyond --units-per-job until at most N remain.
+    /// Entries always carry a `units` list
+    #[arg(long, global = true, value_name = "N", requires = "flat", value_parser = clap::value_parser!(u32).range(1..))]
+    max_jobs: Option<u32>,
+
+    /// For --format gha: add `skip` to every entry and emit a single `"skip":true`
+    /// placeholder when no unit is selected
+    #[arg(long, global = true)]
+    gha_empty_entry: bool,
 }
 
 #[derive(Subcommand)]
@@ -202,7 +222,14 @@ struct DiscoveredProjects {
     projects: Vec<Project>,
     changed_files: Option<HashSet<PathBuf>>,
     changed_units: HashSet<String>,
+    /// Units left out by `--filter`, whose absence from the graph is intentional.
     excluded_dirs: HashSet<String>,
+    /// Units matching `--exclude`, dropped once the graph is validated.
+    dropped_dirs: HashSet<String>,
+}
+
+fn patterns(globs: &[String]) -> Result<Vec<glob::Pattern>, glob::PatternError> {
+    globs.iter().map(|glob| glob::Pattern::new(glob)).collect()
 }
 
 /// List the emitted projects on stderr so tools that consume stdout (Atlantis
@@ -332,11 +359,13 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
     }
 
     let mut excluded_dirs = HashSet::new();
-    let pattern = cli.filter.as_deref().map(glob::Pattern::new).transpose()?;
+    let filters = patterns(&cli.filter)?;
+    let excludes = patterns(&cli.exclude)?;
+    let matches = |patterns: &[glob::Pattern], dir: &Utf8Path| {
+        patterns.iter().any(|pattern| pattern.matches(dir.strip_prefix(&root).unwrap_or(dir).as_str()))
+    };
     let mut included = |dir: &Utf8Path| {
-        if let Some(pattern) = &pattern
-            && !pattern.matches(dir.strip_prefix(&root).unwrap_or(dir).as_str())
-        {
+        if !filters.is_empty() && !matches(&filters, dir) {
             excluded_dirs.insert(dir.to_string());
             return false;
         }
@@ -407,6 +436,15 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
 
     projects.extend(expanded.synthetic_projects.into_iter().filter(|p| included(&p.dir)));
 
+    let (dropped, mut kept): (Vec<_>, Vec<_>) = projects.into_iter().partition(|p| matches(&excludes, &p.dir));
+    let dropped_dirs = dropped.iter().map(|p| p.dir.to_string()).collect();
+    // Saved plans must see an excluded prerequisite as missing. Everything else
+    // validates the graph first.
+    if !cli.saved_plans() {
+        kept.extend(dropped);
+    }
+    let projects = kept;
+
     if cli.verbose {
         eprintln!("Successfully processed {} projects", projects.len());
         if filtered_no_terraform > 0 {
@@ -420,11 +458,12 @@ fn discover_and_process(cli: &Cli) -> Result<DiscoveredProjects, Box<dyn std::er
         changed_files,
         changed_units,
         excluded_dirs,
+        dropped_dirs,
     })
 }
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let discovered = discover_and_process(&cli)?;
+    let mut discovered = discover_and_process(&cli)?;
 
     if cli.verbose {
         report_projects(&discovered);
@@ -481,7 +520,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Generate output
-    let config = build_output_config(&cli, &discovered.root, discovered.changed_files)?;
+    let mut config = build_output_config(&cli, &discovered.root, discovered.changed_files)?;
+    if cli.format == OutputFormat::Gha {
+        config.gha_excluded_dirs = discovered.dropped_dirs;
+    } else {
+        discovered.projects.retain(|p| !discovered.dropped_dirs.contains(p.dir.as_str()));
+    }
     let output = if cli.compare_stack_values {
         terragrunt_dag::output::generate_gha(&discovered.projects, &config, &discovered.changed_units)?
     } else {
@@ -506,6 +550,8 @@ fn build_output_config(
             ("max-layers", cli.max_layers.is_some()),
             ("max-units-per-layer", cli.max_units_per_layer != terragrunt_dag::output::DEFAULT_MAX_UNITS_PER_LAYER),
             ("units-per-job", cli.units_per_job != 1),
+            ("flat", cli.flat),
+            ("gha-empty-entry", cli.gha_empty_entry),
         ] {
             if used {
                 eprintln!(
@@ -536,6 +582,10 @@ fn build_output_config(
         gha_max_layers: cli.max_layers,
         gha_max_units_per_layer: cli.max_units_per_layer,
         gha_units_per_job: cli.units_per_job,
+        gha_excluded_dirs: HashSet::new(),
+        gha_flat: cli.flat,
+        gha_max_jobs: cli.max_jobs,
+        gha_empty_entry: cli.gha_empty_entry,
     })
 }
 
