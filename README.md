@@ -10,6 +10,8 @@ Fast dependency graph generator for terragrunt monorepos. Outputs Atlantis, Digg
 cargo install --path .
 ```
 
+With Nix, use `nix run github:postula/terragrunt-dag` or the flake's `packages.<system>.default`.
+
 ## Usage
 
 ```bash
@@ -34,7 +36,8 @@ terragrunt-dag <ROOT> [OPTIONS]
 Options:
   -f, --format <FORMAT>              Output format [json|yaml|atlantis|digger|gha] (default: json)
   -v, --verbose                      Debug output to stderr
-      --filter <PATTERN>             Filter projects by glob (e.g., 'prod/*', '**/vpc')
+      --filter <PATTERN>             Filter projects by glob (e.g., 'prod/*', '**/vpc'), repeatable
+      --exclude <PATTERN>            Drop projects by glob once the graph is checked, repeatable
       --workflow <NAME>              Workflow name (default: terragrunt)
       --workspace <NAME>             Override workspace for all projects
       --autoplan                     Enable autoplan (default: true)
@@ -50,6 +53,17 @@ Options:
       --max-layers <N>               For `gha`: fail non-zero if the DAG needs more than N layer buckets
       --max-units-per-layer <N>      For `gha`: split layers holding more than N matrix cells (default: 256, 0 disables)
       --units-per-job <K>            For `gha`: pack K units into one matrix cell (default: 1)
+      --flat                         For `gha`: ignore layers, for plans only
+      --max-jobs <N>                 For `--flat`: grow cells until at most N remain
+      --gha-empty-entry              For `gha`: emit a `skip` placeholder when nothing is selected
+
+Commands:
+  plan          Plan one matrix entry and print sanitized rows
+  report        Render rows or an apply journal as Markdown pages
+  seal-plans    Seal saved plans and print the review digest
+  verify-plans  Check an approved bundle without claiming it
+  apply-plans   Claim and apply an approved bundle once
+  cycles        Analyze dependency cycles
 ```
 
 ## What it does
@@ -84,35 +98,86 @@ projects:
 
 ### GitHub Actions / Forgejo Actions matrix
 
-The `gha` format emits a matrix object (`{"include":[...]}`) ready to be consumed by `fromJSON()` in a downstream job. Each entry exposes `name`, `working-directory`, `dependencies`, `layer` (= `execution_order_group`), and `changed`.
+The `gha` format emits a matrix object (`{"include":[...]}`) for `fromJSON()` in a downstream job. Each entry has a `name`, a readable `label` without the `.terragrunt-stack` directories, `working-directory`, `dependencies`, `layer` (= `execution_order_group`) and `changed`.
+
+Plans read state without changing it, so they need no ordering. Use one flat matrix for a whole tree:
 
 ```yaml
 jobs:
-  plan-matrix:
+  discover:
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.gen.outputs.matrix }}
+      matrix: ${{ steps.dag.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - id: gen
+      - id: dag
         run: |
-          echo "matrix=$(terragrunt-dag . --format gha --base-ref origin/main)" >> "$GITHUB_OUTPUT"
+          terragrunt-dag live --format gha --base-ref origin/main --gha-filter-unchanged \
+            --flat --units-per-job 4 --max-jobs 200 --gha-empty-entry > matrix.json
+          echo "matrix=$(cat matrix.json)" >> "$GITHUB_OUTPUT"
 
-  terragrunt:
-    needs: plan-matrix
+  plan:
+    needs: discover
     runs-on: ubuntu-latest
     strategy:
-      matrix: ${{ fromJSON(needs.plan-matrix.outputs.matrix) }}
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
-      - if: ${{ matrix.changed }}
-        working-directory: ${{ matrix.working-directory }}
-        run: terragrunt plan
+      - env:
+          CELL: ${{ toJSON(matrix) }}
+        run: terragrunt-dag plan live --cell "$CELL" --bundle "$RUNNER_TEMP/plans" > rows.json
 ```
 
-`dependencies` and `layer` let callers chain layered jobs via `needs:` instead of per-step `if:` filtering. `--base-ref` requires `git` on PATH (standard in CI); by default a Git failure warns on stderr and marks all units unchanged. Use `--max-layers <N>` to fail-fast when the DAG exceeds the number of layer-jobs your workflow has hardcoded.
+[The example workflow](.github/workflows/example-gha-matrix.yml) runs this against [a small tree](examples/ci/README.md), then collects the rows into one report.
+
+- `--filter` and `--exclude` can be repeated. A unit is kept when it matches any
+  filter and no exclude. Excludes apply after change detection, so a change in an
+  excluded unit still selects its dependents. `--strict` accepts dependencies on
+  excluded units. Use excludes for units CI has no credentials for.
+- `--flat` ignores layers and packs units across the whole selection. Cells hold
+  `--units-per-job` units and grow until at most `--max-jobs` remain. With
+  `--max-jobs`, entries always carry a `units` list. Flat entries leave out
+  `dependencies`. Never use a flat matrix to apply.
+- `--gha-empty-entry` adds `"skip":false` to every entry. When nothing is selected
+  it emits one entry with `"skip":true` and `"excluded"`, the number of selected
+  units that `--exclude` dropped. Runners that cannot expand an empty matrix get
+  a job to run, and `plan` does nothing on it. Skip login steps with
+  `if: ${{ !matrix.skip }}`.
+- `--base-ref` requires `git` on PATH. By default a Git failure warns on stderr and
+  marks all units unchanged.
+
+To apply, order matters. Give each `layer` its own job, chain the jobs with
+`needs:` and pass `--max-layers <N>` so that a DAG deeper than the workflow fails
+instead of dropping units. [Saved plans](#promote-saved-plans) apply in dependency
+order from a single job.
+
+### Planning a matrix entry
+
+`terragrunt-dag plan <ROOT> --cell <JSON> --bundle <DIR>` plans the units of one
+matrix entry, in either shape. Paths are relative to the scan root, so generate
+the matrix without `--base-dir`. [Generate stacks](https://docs.terragrunt.com/reference/cli/commands/stack/generate/)
+first, with `terragrunt --working-dir <ROOT> stack generate`.
+
+- **stdout** has one [report row](#render-ci-reports) per unit, with counts, resource
+  addresses and output names. It never contains values. `for_each` keys become `[*]`
+  unless you pass `--show-instance-keys`.
+- **stderr** has Terragrunt's own log.
+- **The bundle** has `<unit>/plan.bin`, in the layout `seal-plans` reads, and
+  `<unit>/plan.txt`, the readable plan. Both can contain secrets. Keep them private
+  or decide yourself what to publish.
+
+A failed unit doesn't stop the others. The command prints every row, then exits
+nonzero. A unit that Terragrunt leaves out, for example through an
+[`exclude` block](https://docs.terragrunt.com/reference/hcl/blocks/exclude/), is
+reported as `skipped` and doesn't fail the run. Plans that only import, move or
+forget resources count as changes.
+
+Set Terragrunt and OpenTofu options through their environment variables, such as
+`TG_BACKEND_REQUIRE_BOOTSTRAP=true` or `TF_CLI_ARGS_plan=-lock=false`. This command
+is tested with Terragrunt 1.2 and OpenTofu 1.13.
 
 ### Watching local files and directories
 
@@ -254,7 +319,7 @@ stop the scan. Comparison never mixes generated and statically evaluated values.
 
 ### Keeping a wide layer under the matrix cap
 
-GitHub Actions [caps a matrix at 256 jobs per workflow run](https://docs.github.com/en/actions/reference/limits), so a layer wider than that produces a matrix the consumer cannot expand. Units within a layer are mutually independent, so there are two safe ways to narrow one, and they cost different things:
+GitHub Actions [caps a matrix at 256 jobs per workflow run](https://docs.github.com/en/actions/reference/limits), so a layer wider than that produces a matrix the consumer cannot expand. For plans, `--flat --max-jobs` avoids layers altogether. This section covers layered workflows. Units within a layer are mutually independent, so there are two safe ways to narrow one, and they cost different things:
 
 - `--units-per-job <K>` (default `1`) packs K units into one matrix cell. One job runs them back to back. Cell count drops, **depth does not change**.
 - `--max-units-per-layer <N>` (default `256`) splits a layer holding more than N cells into `ceil(cells/N)` consecutive layers. This adds a barrier per split and charges the extra depth against `--max-layers`.
@@ -288,7 +353,7 @@ A unit is marked changed if any of its own source files changed, and (with `--ca
 
 ## Promote saved plans
 
-Two opt-in commands replace CI code for manifest creation, checksum and expiry
+These opt-in commands replace CI code for manifest creation, checksum and expiry
 checks, claiming an approval, ordering units and tracking partial failures.
 Use the same root and optional `--filter` in both jobs. Include every resolved
 dependency. Empty selections, cycles, project processing errors and unmaterialized
@@ -298,9 +363,10 @@ discovery cannot evaluate every Terragrunt expression.
 ### Example for one independent unit
 
 Start with a clean, trusted checkout. Have the planning job write its binary
-plan for `live/api` to `$BUNDLE/api/plan.bin` and inspect it against deployment
-policy. Use a fresh private bundle directory outside the checkout. Mirror each
-unit's root-relative path, placing a root unit's `plan.bin` directly in the bundle.
+plan for `live/api` to `$BUNDLE/api/plan.bin`, as `terragrunt-dag plan` does, and
+inspect it against deployment policy. Use a fresh private bundle directory outside
+the checkout. Mirror each unit's root-relative path, placing a root unit's
+`plan.bin` directly in the bundle.
 
 ```bash
 terragrunt-dag seal-plans live --filter api --bundle "$BUNDLE" \
@@ -323,6 +389,10 @@ terragrunt-dag apply-plans live --filter api --bundle "$BUNDLE" \
   --revision "$(git rev-parse HEAD)" --tree "$(git rev-parse 'HEAD^{tree}')" \
   --target "$ENVIRONMENT/live" --digest "$APPROVED_DIGEST" --claims "$CLAIMS"
 ```
+
+To inspect a downloaded bundle before claiming it, run `verify-plans` with the same
+options except `--claims`. It makes the same checks and prints the manifest without
+claiming or running anything. `apply-plans` repeats them.
 
 For merges, independently verify that the reviewed source belongs to the current
 merge and supply that source revision with the actual deployment tree. The CLI
@@ -356,9 +426,18 @@ Never delete a claim to retry or reseal stale plans.
 
 ## Render CI reports
 
-`terragrunt-dag report` reads sanitized JSON on stdin. Use the same input for
-ordinary and saved plans. Supply the expected unit count from discovery so
-missing results stay visible.
+`terragrunt-dag report` reads sanitized JSON on stdin, such as the output of
+`terragrunt-dag plan`. Several documents can follow each other, one per job.
+Pass the discovery matrix so that a missing or unexpected unit is named and
+clears `ok`:
+
+```bash
+cat rows-*.json | terragrunt-dag report live --expected-from matrix.json
+```
+
+The result then also has `units`, the merged rows for further automation. It is
+`null` when the units don't match the matrix exactly. Without a matrix file,
+supply the expected number of units instead.
 
 ```bash
 terragrunt-dag report --expected 2 <<'JSON'
@@ -372,8 +451,9 @@ terragrunt-dag report --expected 2 <<'JSON'
 JSON
 ```
 
-Use one row per unit with status `changed`, `unchanged` or `failed`. For changes,
-`create`, `update` and `destroy` default to zero. All zeros means outputs only.
+Use one row per unit with status `changed`, `unchanged`, `skipped` or `failed`. For
+changes, `create`, `update`, `destroy`, `import` and `forget` default to zero. All
+zeros means that only outputs or resource addresses change.
 Count replacements as both create and destroy. Omit `environment` to use the
 nearest `env.hcl` under the optional root argument, falling back to `Other`.
 Only pass allowlisted public text. Fencing protects Markdown formatting and
