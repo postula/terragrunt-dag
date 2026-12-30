@@ -1,5 +1,6 @@
 //! terragrunt-dag CLI - Generate dependency graph for terragrunt projects
 
+mod planner;
 mod plans;
 mod report;
 
@@ -152,6 +153,8 @@ struct Cli {
 enum Commands {
     /// Analyze dependency cycles in detail
     Cycles,
+    /// Plan the units of one matrix cell and print sanitized rows for `report`
+    Plan(planner::Options),
     /// Render sanitized plan JSON or an apply journal from stdin as ordered Markdown pages
     Report(report::Options),
     /// Seal saved plan files into a manifest and print its review digest
@@ -209,6 +212,10 @@ fn main() -> ExitCode {
     let result = match &cli.command {
         None => run(cli),
         Some(Commands::Cycles) => run_cycles_command(&cli),
+        Some(Commands::Plan(_)) if cli.base_dir.is_some() || !cli.filter.is_empty() || !cli.exclude.is_empty() => {
+            Err("plan runs the units of --cell as given, so --filter and --exclude belong to discovery and --base-dir is unsupported".into())
+        }
+        Some(Commands::Plan(options)) => options.run(cli.root.as_deref()),
         Some(Commands::Report(options)) => options.run(cli.root.as_deref()),
         Some(Commands::SealPlans {
             inputs,

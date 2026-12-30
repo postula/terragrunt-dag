@@ -54,7 +54,7 @@ fn risk_order_totals_and_incomplete_selection() {
     assert!(page.contains("| **Total** | 3 | 3 | 1 | 1 |"));
     assert!(page.find("dev/db").unwrap() < page.find("test/web").unwrap());
     assert!(page.find("test/web").unwrap() < page.find("dev/api").unwrap());
-    assert!(page.contains("outputs only"));
+    assert!(page.contains("outputs or moves only"));
     assert!(page.contains("Unchanged units (1)"));
     assert!(!page.contains("discard this"));
     assert!(!page.contains("DO NOT SHOW"));
@@ -215,4 +215,55 @@ fn unsafe_inputs_and_unrenderable_budgets_fail_without_echoing_content() {
         assert!(!result.status.success());
         assert!(!String::from_utf8_lossy(&result.stderr).contains("private"));
     }
+}
+
+#[test]
+fn exact_selection_catches_a_wrong_unit_with_the_right_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("matrix.json");
+    let args = ["--expected-from", path.to_str().unwrap()];
+    let matrix = json!({"include": [
+        {"working-directory": "a", "skip": false},
+        {"units": [{"working-directory": "b"}]},
+    ]});
+    std::fs::write(&path, matrix.to_string()).unwrap();
+    let rows = |second: &str, status: &str| {
+        let first = json!({"units": [{"unit": "a", "status": "unchanged"}]});
+        let second = json!({"units": [{"unit": second, "status": status}]});
+        format!("{first}\n{second}")
+    };
+
+    let exact = report(&args, &rows("b", "skipped"));
+    assert_eq!(exact["ok"], true);
+    assert_eq!(exact["units"].as_array().unwrap().len(), 2);
+
+    let failed = report(&args, &rows("b", "failed"));
+    assert_eq!(failed["ok"], false);
+    assert_eq!(failed["units"][0]["status"], "failed"); // risk order
+
+    let wrong = report(&args, &rows("c", "unchanged"));
+    assert_eq!((&wrong["ok"], &wrong["units"]), (&json!(false), &Value::Null));
+    let page = pages(&wrong)[0];
+    assert!(page.contains("<code>b</code> · missing") && page.contains("<code>c</code> · not selected"));
+
+    std::fs::write(&path, json!({"include": [{"working-directory": "", "skip": true}]}).to_string()).unwrap();
+    let empty = report(&args, "");
+    assert_eq!((&empty["ok"], &empty["units"]), (&json!(true), &json!([])));
+
+    assert!(!run(&[], "").status.success());
+    assert!(!run(&["--expected-from", "nowhere.json"], "").status.success());
+}
+
+#[test]
+fn imports_and_forgotten_resources_are_visible() {
+    let input = json!({"units": [
+        {"unit": "a", "status": "changed", "import": 2},
+        {"unit": "b", "status": "changed", "forget": 1},
+    ]});
+    let report = report(&["--expected", "2"], &input.to_string());
+    let page = pages(&report)[0];
+    assert!(page.contains("| Other | 2 | 0 | 0 | 0 | 2 | 1 |"));
+    assert!(page.contains("+0 ~0 -0 · 2 import"));
+    assert!(page.contains("+0 ~0 -0 · 1 forget"));
+    assert!(!run(&["--expected", "1"], r#"{"units":[{"unit":"a","status":"skipped","import":1}]}"#).status.success());
 }
