@@ -315,6 +315,16 @@ pub struct OutputConfig {
     /// For `Gha` output: units packed into one matrix cell. `1` emits one cell
     /// per unit, the flat entry shape.
     pub gha_units_per_job: u32,
+    /// For `Gha` output: absolute directories dropped after change detection, so
+    /// a change in an excluded unit still selects its dependents.
+    pub gha_excluded_dirs: HashSet<String>,
+    /// For `Gha` output: ignore layers and pack cells across the whole selection.
+    pub gha_flat: bool,
+    /// For flat `Gha` output: grow cells beyond `gha_units_per_job` until at most
+    /// this many remain. Always emits the batched entry shape.
+    pub gha_max_jobs: Option<u32>,
+    /// For `Gha` output: tag entries with `skip` and emit a placeholder when none remain.
+    pub gha_empty_entry: bool,
 }
 
 impl Default for OutputConfig {
@@ -334,6 +344,10 @@ impl Default for OutputConfig {
             gha_max_layers: None,
             gha_max_units_per_layer: DEFAULT_MAX_UNITS_PER_LAYER,
             gha_units_per_job: 1,
+            gha_excluded_dirs: HashSet::new(),
+            gha_flat: false,
+            gha_max_jobs: None,
+            gha_empty_entry: false,
         }
     }
 }
@@ -383,6 +397,12 @@ fn make_relative(path: &camino::Utf8Path, base_dir: Option<&camino::Utf8Path>) -
 /// - "live/prod/vpc" -> "live_prod_vpc"
 fn derive_name_from_dir(relative_dir: &str) -> String {
     relative_dir.replace(['/', '\\'], "_")
+}
+
+/// Readable form of a unit path, without the directories Terragrunt generates.
+fn label_from_dir(relative_dir: &str) -> String {
+    let parts: Vec<&str> = relative_dir.split('/').filter(|part| *part != ".terragrunt-stack").collect();
+    parts.join("/")
 }
 
 /// Convert a dependency path (absolute) to a dependency name using base_dir.
@@ -457,6 +477,7 @@ struct GhaOutput {
 #[derive(Serialize)]
 struct GhaProject {
     name: String,
+    label: String,
     #[serde(rename = "working-directory", skip_serializing_if = "Option::is_none")]
     working_directory: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -465,15 +486,24 @@ struct GhaProject {
     changed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     units: Option<Vec<GhaUnit>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skip: Option<bool>,
+    /// Selected units dropped by `--exclude`, on the placeholder only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    excluded: Option<usize>,
 }
 
 /// One unit inside a batched cell.
 #[derive(Serialize)]
 struct GhaUnit {
     name: String,
+    label: String,
     #[serde(rename = "working-directory")]
     working_directory: String,
-    dependencies: Vec<String>,
+    /// Omitted from flat matrices, where nothing is ordered and the lists can
+    /// push a large matrix past the job output limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dependencies: Option<Vec<String>>,
     changed: bool,
 }
 
@@ -769,31 +799,53 @@ pub fn generate_gha(
         _ => projects.iter().collect(),
     };
 
-    let layers = compute_layers_of(&retained);
+    let (excluded, retained): (Vec<&Project>, Vec<&Project>) =
+        retained.into_iter().partition(|p| config.gha_excluded_dirs.contains(p.dir.as_str()));
+    if !excluded.is_empty() {
+        eprintln!("Excluded {} selected units:", excluded.len());
+        for project in &excluded {
+            eprintln!("  {}", make_relative(&project.dir, config.base_dir.as_deref()));
+        }
+    }
+
+    let layers = if config.gha_flat {
+        HashMap::new()
+    } else {
+        compute_layers_of(&retained)
+    };
 
     // Batch and split before the `gha_max_layers` check: splitting adds depth,
     // so a cap measured beforehand would pass and then emit more layers than
     // the consumer has jobs for.
     let depth_before_split = layer_depth(&layers);
-    let cells = assign_cells(&retained, &layers, config.gha_units_per_job, config.gha_max_units_per_layer);
+    let (units_per_job, max_per_layer) = if config.gha_flat {
+        let needed = config.gha_max_jobs.map_or(1, |max| retained.len().div_ceil(max.max(1) as usize) as u32);
+        (config.gha_units_per_job.max(needed), 0)
+    } else {
+        (config.gha_units_per_job, config.gha_max_units_per_layer)
+    };
+    let cells = assign_cells(&retained, &layers, units_per_job, max_per_layer);
     let depth = cells.iter().map(|(layer, _)| *layer).max().map(|m| m + 1).unwrap_or(0);
 
     let describe = |p: &Project| {
         let dir = make_relative(&p.dir, config.base_dir.as_deref());
         GhaUnit {
             name: derive_name_from_dir(&dir),
-            dependencies: p
-                .project_dependencies
-                .iter()
-                .map(|dep_path| dependency_path_to_name(dep_path, config.base_dir.as_deref()))
-                .collect(),
+            label: label_from_dir(&dir),
+            dependencies: (!config.gha_flat).then(|| {
+                p.project_dependencies
+                    .iter()
+                    .map(|dep_path| dependency_path_to_name(dep_path, config.base_dir.as_deref()))
+                    .collect()
+            }),
             changed: changed_units.as_ref().is_none_or(|set| set.contains(p.dir.as_str())),
             working_directory: dir,
         }
     };
 
-    let batched = config.gha_units_per_job > 1;
-    let entries: Vec<GhaProject> = cells
+    let batched = config.gha_units_per_job > 1 || (config.gha_flat && config.gha_max_jobs.is_some());
+    let skip = config.gha_empty_entry.then_some(false);
+    let mut entries: Vec<GhaProject> = cells
         .into_iter()
         .map(|(layer, units)| {
             let mut described: Vec<GhaUnit> = units.iter().map(|p| describe(p)).collect();
@@ -804,30 +856,51 @@ pub fn generate_gha(
                 let only = described.remove(0);
                 return GhaProject {
                     name: only.name,
+                    label: only.label,
                     working_directory: Some(only.working_directory),
-                    dependencies: Some(only.dependencies),
+                    dependencies: only.dependencies,
                     layer,
                     changed,
                     units: None,
+                    skip,
+                    excluded: None,
                 };
             }
 
             // `name` is only a job label here; the units carry the real data.
-            let name = match described.as_slice() {
-                [only] => only.name.clone(),
-                [first, rest @ ..] => format!("{} (+{} more)", first.name, rest.len()),
+            let title = |field: fn(&GhaUnit) -> &str| match described.as_slice() {
+                [only] => field(only).to_string(),
+                [first, rest @ ..] => format!("{} (+{} more)", field(first), rest.len()),
                 [] => String::new(),
             };
             GhaProject {
-                name,
+                name: title(|unit| &unit.name),
+                label: title(|unit| &unit.label),
                 working_directory: None,
                 dependencies: None,
                 layer,
                 changed,
                 units: Some(described),
+                skip,
+                excluded: None,
             }
         })
         .collect();
+
+    // Forgejo never finishes a job whose matrix is empty.
+    if entries.is_empty() && config.gha_empty_entry {
+        entries.push(GhaProject {
+            name: "no-units".into(),
+            label: "no-units".into(),
+            working_directory: (!batched).then(String::new),
+            dependencies: (!batched && !config.gha_flat).then(Vec::new),
+            layer: 0,
+            changed: false,
+            units: batched.then(Vec::new),
+            skip: Some(true),
+            excluded: Some(excluded.len()),
+        });
+    }
 
     if let Some(max) = config.gha_max_layers
         && depth > max
