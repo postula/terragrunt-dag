@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Nested stack discovery no longer emits an extra parent unit when the
+  filesystem returns a generated child stack before its parent.
 - Release builds use the tagged Rust toolchain and lockfile, matching CI.
   Removed the duplicate homepage that caused Cargo 1.101 to reject builds
   with warnings denied.
