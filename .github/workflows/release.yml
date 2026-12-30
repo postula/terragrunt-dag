@@ -70,11 +70,11 @@ jobs:
             os: ubuntu-latest
             archive: tar.gz
             cross: true
-          # Linux aarch64 (musl, static)
+          # Linux aarch64 (musl, static). Built natively: the linker wrapper in
+          # cross 0.2.5 prints a trace, which rustc reports as a warning.
           - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
+            os: ubuntu-24.04-arm
             archive: tar.gz
-            cross: true
           # macOS x86_64
           - target: x86_64-apple-darwin
             os: macos-latest
