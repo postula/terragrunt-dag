@@ -101,7 +101,19 @@ impl Inputs {
     }
 
     pub(super) fn apply(&self, graph: DiscoveredProjects, digest: &str, claims: &Utf8Path) -> Result<()> {
-        let bundle = self.validate(&graph)?;
+        let (manifest, snapshots) = self.verify(&graph, digest)?;
+        consume(&graph.root, &manifest, snapshots, claims, digest)
+    }
+
+    /// Prints the approved manifest without claiming or running it.
+    pub(super) fn print_verified(&self, graph: DiscoveredProjects, digest: &str) -> Result<()> {
+        let (manifest, _) = self.verify(&graph, digest)?;
+        println!("{}", serde_json::to_string(&manifest)?);
+        Ok(())
+    }
+
+    fn verify(&self, graph: &DiscoveredProjects, digest: &str) -> Result<(Manifest, Vec<TempPath>)> {
+        let bundle = self.validate(graph)?;
         let path = bundle.join("manifest.json");
         if !path.is_file() || path.canonicalize_utf8()? != path {
             return Err("Missing or unsafe manifest".into());
@@ -119,17 +131,17 @@ impl Inputs {
             return Err("Manifest version, revision, tree or target mismatch".into());
         }
         let mut snapshots = Vec::new();
-        if manifest.units != read_units(&graph, &bundle, Some(&mut snapshots))? {
+        if manifest.units != read_units(graph, &bundle, Some(&mut snapshots))? {
             return Err("Unit selection, dependencies or plan checksum changed".into());
         }
         if !manifest.valid_at(now()?) {
             return Err("Plan expired or not yet valid".into());
         }
-        consume(&graph.root, &manifest, snapshots, claims, digest)
+        Ok((manifest, snapshots))
     }
 }
 
-fn unit_name(dir: String) -> String {
+pub(super) fn unit_name(dir: String) -> String {
     if dir.is_empty() {
         ".".into()
     } else {

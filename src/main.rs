@@ -162,6 +162,14 @@ enum Commands {
         #[arg(long)]
         ttl_seconds: std::num::NonZeroU64,
     },
+    /// Check an approved bundle and print its manifest without claiming or running it
+    VerifyPlans {
+        #[command(flatten)]
+        inputs: plans::Inputs,
+        /// SHA-256 of the manifest from the trusted review
+        #[arg(long)]
+        digest: String,
+    },
     /// Verify and consume an approved bundle once in dependency order
     ApplyPlans {
         #[command(flatten)]
@@ -181,7 +189,10 @@ impl Cli {
     }
 
     fn saved_plans(&self) -> bool {
-        matches!(self.command, Some(Commands::SealPlans { .. } | Commands::ApplyPlans { .. }))
+        matches!(
+            self.command,
+            Some(Commands::SealPlans { .. } | Commands::VerifyPlans { .. } | Commands::ApplyPlans { .. })
+        )
     }
 
     fn strict_graph(&self) -> bool {
@@ -203,6 +214,10 @@ fn main() -> ExitCode {
             inputs,
             ttl_seconds,
         }) => discover_and_process(&cli).and_then(|graph| inputs.seal(graph, ttl_seconds.get())),
+        Some(Commands::VerifyPlans {
+            inputs,
+            digest,
+        }) => discover_and_process(&cli).and_then(|graph| inputs.print_verified(graph, digest)),
         Some(Commands::ApplyPlans {
             inputs,
             digest,
