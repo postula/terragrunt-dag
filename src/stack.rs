@@ -217,7 +217,11 @@ fn expand_inner(
 ) -> ExpandedDiscovery {
     let mut state = ExpandState::new(snapshot);
 
-    for stack_file in stack_files {
+    // Visit parents before materialized copies. Otherwise deduplication can
+    // hide every child during recursion and leave a spurious parent unit.
+    let mut ordered: Vec<_> = stack_files.iter().collect();
+    ordered.sort_by_cached_key(|path| path.components().count());
+    for stack_file in ordered {
         // Generated copies are reached through their source declarations. Expanding
         // them again as roots would lose both the parent binding and source identity.
         if cache.generated.is_some() && stack_file.components().any(|c| c.as_str() == ".terragrunt-stack") {
@@ -1668,16 +1672,11 @@ mod tests {
 
         let top = root.join("live/terragrunt.stack.hcl").canonicalize_utf8().unwrap();
         let materialized = root.join("live/.terragrunt-stack/consul/terragrunt.stack.hcl").canonicalize_utf8().unwrap();
-        let cache = ParseCache::new();
-        let expanded = expand(Vec::new(), &[top, materialized], &cache);
-
-        let agent_count = expanded.synthetic_projects.iter().filter(|p| p.dir.as_str().ends_with("/agent")).count();
-        assert_eq!(
-            agent_count,
-            1,
-            "leaf 'agent' should appear exactly once; got: {:?}",
-            expanded.synthetic_projects.iter().map(|p| &p.dir).collect::<Vec<_>>()
-        );
+        for files in [[top.clone(), materialized.clone()], [materialized, top]] {
+            let expanded = expand(Vec::new(), &files, &ParseCache::new());
+            assert_eq!(expanded.synthetic_projects.len(), 1);
+            assert!(expanded.synthetic_projects[0].dir.ends_with("consul/.terragrunt-stack/agent"));
+        }
     }
 
     #[test]
