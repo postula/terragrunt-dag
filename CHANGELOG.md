@@ -5,6 +5,37 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0]
+
+### Added
+
+- `plan` runs the units of one matrix entry and prints sanitized rows for
+  `report`. It reads OpenTofu's JSON plan, continues after a failed unit and
+  reports units skipped by a Terragrunt `exclude` block as `skipped`. Imports,
+  moves and forgotten resources count as changes. `plan.bin` and `plan.txt` go to
+  a private bundle that `seal-plans` can read. `for_each` keys are redacted unless
+  `--show-instance-keys` is set.
+- `report` accepts several JSON documents on stdin. `--expected-from` checks the
+  results against the exact units of the discovery matrix and returns the merged
+  rows. Rows accept `import` and `forget` counts and the `skipped` status.
+- `verify-plans` runs the checks of `apply-plans` and prints the manifest without
+  claiming or running the plans.
+- `--exclude` drops units after change detection, and `--filter` can be repeated.
+- `--flat` and `--max-jobs` pack units across layers for plan-only workflows.
+- `--gha-empty-entry` emits a `skip` placeholder when no unit is selected.
+- Matrix entries carry a readable `label`.
+- A Nix flake builds the CLI for Linux and macOS.
+
+### Changed
+
+- The README and example workflow plan a tree with one matrix instead of one job
+  per layer. Layers are only needed to apply.
+- `report` describes a change without resource counts as `outputs or moves only`.
+- `OutputConfig` has new public fields. Library callers that build it field by
+  field need `..Default::default()`.
+
+[0.10.0]: https://github.com/postula/terragrunt-dag/releases/tag/v0.10.0
+
 ## [0.9.1]
 
 ### Fixed
