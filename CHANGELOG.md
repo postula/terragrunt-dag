@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0]
+
+### Added
+
+- `plan --capture-inputs` checks rendered Terragrunt inputs against the saved
+  plan and writes their digest and the plan checksum to a private `inputs.json`.
+- `apply-plans` rechecks inputs after prerequisites succeed. Changed or unreadable
+  inputs produce `replan_required` in the journal. The report counts the unit
+  as blocked. Unaffected branches can finish.
+
+### Changed
+
+- **Breaking for dependent bundles.** Regenerate dependent plans with
+  `--capture-inputs` and keep `inputs.json` beside each dependent `plan.bin`
+  until `seal-plans` creates a v2 manifest. Review the new digest before applying.
+  Independent bundles continue to use v1.
+
+[0.11.0]: https://github.com/postula/terragrunt-dag/releases/tag/v0.11.0
+
 ## [0.10.0]
 
 ### Added
