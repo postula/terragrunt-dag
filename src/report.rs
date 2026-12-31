@@ -85,6 +85,7 @@ pub(super) enum Status {
     LaunchFailed,
     Expired,
     Blocked,
+    ReplanRequired,
 }
 
 impl Unit {
@@ -110,7 +111,7 @@ impl Unit {
         match self.status {
             Status::Failed | Status::LaunchFailed | Status::Running => 0,
             Status::Changed if self.destroy > 0 || self.forget > 0 => 1,
-            Status::Changed | Status::Expired | Status::Blocked => 2,
+            Status::Changed | Status::Expired | Status::Blocked | Status::ReplanRequired => 2,
             Status::Applied | Status::Unchanged | Status::Skipped => 3,
         }
     }
@@ -122,6 +123,7 @@ impl Unit {
             Status::Running => "interrupted (outcome unknown)",
             Status::Expired => "expired",
             Status::Blocked => "blocked",
+            Status::ReplanRequired => "blocked (inputs changed or unreadable, replan and review)",
             Status::Applied => "applied",
             Status::Unchanged => "unchanged",
             Status::Skipped => "skipped",
@@ -254,7 +256,7 @@ impl Totals {
             Status::Applied => self.applied += 1,
             Status::Running => self.interrupted += 1,
             Status::Expired => self.expired += 1,
-            Status::Blocked => self.blocked += 1,
+            Status::Blocked | Status::ReplanRequired => self.blocked += 1,
         }
     }
 
