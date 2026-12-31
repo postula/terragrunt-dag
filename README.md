@@ -360,6 +360,41 @@ dependency. Empty selections, cycles, project processing errors and unmaterializ
 stack units are rejected. Check the discovered graph before approval. Static
 discovery cannot evaluate every Terragrunt expression.
 
+### Promoting units with dependencies
+
+When a unit reads another unit's outputs through Terragrunt `inputs`, the
+upstream apply can invalidate the saved downstream plan. For any cell with
+dependent units, run the planner in the trusted checkout with input capture enabled.
+
+```bash
+terragrunt-dag plan live --cell "$CELL" --bundle "$BUNDLE" --capture-inputs
+```
+
+The planner runs [`terragrunt render --json`](https://docs.terragrunt.com/reference/cli/commands/render/)
+before and after planning. Both renders must agree, and every rendered input
+must match its [saved variable](https://opentofu.org/docs/internals/json-format/)
+as JSON. A missing variable, type conversion or override can prevent capture.
+Keep each unit's private `inputs.json` beside `plan.bin` until sealing. It binds
+the plan checksum to the input digest. Keep these files in the same trusted
+storage as the plan.
+
+`seal-plans` requires capture for every unit with a discovered prerequisite.
+Bundles with dependencies use manifest v2. Use the upgraded planner to regenerate
+old dependent bundles and review their new digests. Independent bundles still
+use v1. After sealing, only the manifest and plan binaries need to travel to
+the apply job.
+
+After a unit's prerequisites succeed, `apply-plans` renders its inputs again
+immediately before execution. Changed or unreadable inputs produce
+`replan_required` in the journal and count as blocked in the report. That unit
+never starts, its descendants are blocked, and unaffected branches can finish.
+The claim stays consumed. Reconcile completed changes, generate a fresh plan
+and obtain approval for its new digest. CI controls who can approve that digest.
+
+This check covers rendered `inputs` only. It cannot detect changes confined to
+generated files, hooks or provider configuration. Use stable inputs, serialize
+concurrent writers and keep credentials available for dependency reads.
+
 ### Example for one independent unit
 
 Start with a clean, trusted checkout. Have the planning job write its binary

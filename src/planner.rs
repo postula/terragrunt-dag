@@ -1,6 +1,7 @@
 //! Plan the units of one matrix cell and summarize them without exposing resource values.
 
-use super::plans::unit_name;
+use super::inputs::{Render, STAMP};
+use super::plans::{sha256, unit_name};
 use super::report::{Status, Unit};
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use serde::Deserialize;
@@ -52,6 +53,9 @@ pub(super) struct Options {
     /// Keep for_each keys in reported addresses instead of [*]
     #[arg(long)]
     show_instance_keys: bool,
+    /// Bind rendered inputs to plan.bin for promotion of units with dependencies
+    #[arg(long)]
+    capture_inputs: bool,
 }
 
 impl Options {
@@ -74,7 +78,8 @@ impl Options {
                 return Err(format!("Unsafe or duplicate unit in --cell: {unit:?}").into());
             }
             // A leftover plan would be reported as this run's result.
-            if output_dir(&bundle, unit).join("plan.bin").exists() {
+            let dir = output_dir(&bundle, unit);
+            if dir.join("plan.bin").exists() || dir.join(STAMP).exists() {
                 return Err(format!("The bundle already holds a plan for {unit}").into());
             }
         }
@@ -103,6 +108,7 @@ impl Options {
             return Err("no terragrunt.hcl under the scan root, generate the stacks first".into());
         }
         let bin = out.join("plan.bin");
+        let render = self.capture_inputs.then(|| Render::read(&dir)).transpose()?;
         // A plain `run` ignores `exclude` blocks. Filtering on the unit itself honors them and
         // leaves nested units out. The boundary keeps Terragrunt from scanning the whole
         // repository, as a variable because older versions reject the flag.
@@ -119,6 +125,10 @@ impl Options {
             return Ok(Unit::new(unit.into(), Status::Skipped, String::new()));
         }
 
+        let capture = match render {
+            Some(inputs) => Some((inputs, sha256(&fs::read(&bin)?))),
+            None => None,
+        };
         let output = show(&dir, &["-json"], &bin)?;
         // `run_cmd` and hooks print to the same stream as OpenTofu.
         let start = output
@@ -132,6 +142,9 @@ impl Options {
 
         let text = show(&dir, &["-no-color"], &bin)?;
         fs::write(out.join("plan.txt"), text.strip_prefix(&output[..start]).unwrap_or(&text))?;
+        if let Some((inputs, digest)) = capture {
+            inputs.capture(&dir, out, line, digest)?;
+        }
         Ok(row)
     }
 }

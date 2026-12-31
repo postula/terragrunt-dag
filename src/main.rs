@@ -1,5 +1,6 @@
 //! terragrunt-dag CLI - Generate dependency graph for terragrunt projects
 
+mod inputs;
 mod planner;
 mod plans;
 mod report;

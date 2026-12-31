@@ -26,6 +26,13 @@ set -eu
 unit=${PWD##*/}
 echo "$unit: $*" >> "$TEST_DIR/calls"
 case "$*" in
+  "render "*)
+    echo 'private-render' >&2
+    if [ -f "$TEST_DIR/bundle/ok/plan.bin" ] && [ -f "$TEST_DIR/drift" ]; then
+      echo '{"inputs":{"token":"new-secret"}}'
+    else
+      echo '{"inputs":{"token":"old-secret"}}'
+    fi ;;
   *"--filter ./ -- plan "*)
     echo "private log of $unit"
     [ "$unit" != broken ] || exit 1
@@ -35,6 +42,7 @@ case "$*" in
     echo "run_cmd noise"
     /bin/cat "$TEST_DIR/plan.json" ;;
   *"show -no-color"*)
+    if [ -f "$TEST_DIR/replace" ]; then echo replaced > "$TEST_DIR/bundle/ok/plan.bin"; fi
     echo "run_cmd noise"
     echo "  ~ members = old -> new" ;;
   *) exit 2 ;;
@@ -159,4 +167,28 @@ fn placeholder_succeeds_without_running_terragrunt() {
     assert!(output.status.success());
     assert!(rows(&output).is_empty());
     assert!(!fixture.dir.join("calls").exists());
+}
+
+#[test]
+fn invalid_capture_never_produces_a_sealable_input_stamp() {
+    for mode in ["drift", "replace", "missing", "override"] {
+        let fixture = Fixture::new();
+        fs::write(fixture.dir.join(mode), "").unwrap();
+        let value = if mode == "override" {
+            "overridden-secret"
+        } else {
+            "old-secret"
+        };
+        if mode != "missing" {
+            let plan = json!({"format_version":"1.0", "variables":{"token":{"value":value}}});
+            fs::write(fixture.dir.join("plan.json"), plan.to_string()).unwrap();
+        }
+        let output = fixture.plan(batch(&["ok"]), &["--capture-inputs"]);
+        assert!(!output.status.success(), "{mode}");
+        assert_eq!(rows(&output)[0]["status"], "failed");
+        assert!(!fixture.dir.join("bundle/ok/inputs.json").exists());
+        for hidden in ["secret", "private-render"] {
+            assert!(!format!("{output:?}").contains(hidden));
+        }
+    }
 }

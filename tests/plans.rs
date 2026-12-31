@@ -25,10 +25,35 @@ impl Fixture {
             r#"#!/bin/sh
 set -eu
 unit=${PWD##*/}
+case "$*" in
+  "render "*)
+    [ "$unit" != d ] || exit 3
+    echo 'private render diagnostics' >&2
+    if [ "$unit" = b ] && [ -f "$TEST_DIR/changed" ]; then
+      case "$(/bin/cat "$TEST_DIR/changed")" in
+        changed) echo '{"inputs":{"token":"private-new"}}' ;;
+        missing) echo '{"inputs":{}}' ;;
+        unreadable) echo 'private render output'; exit 1 ;;
+        invalid) echo '{"inputs":null}' ;;
+        malformed) echo 'private render output' ;;
+      esac
+    else
+      echo '{"inputs":{"token":"private-old"}}'
+    fi
+    exit 0 ;;
+  *"-- plan "*)
+    for arg; do case "$arg" in -out=*) printf 'plan-%s' "$unit" > "${arg#-out=}" ;; esac; done
+    exit 0 ;;
+  *"show -json "*)
+    echo '{"format_version":"1.0","variables":{"token":{"value":"private-old"}}}'
+    exit 0 ;;
+  *"show -no-color "*) exit 0 ;;
+esac
 echo "$unit" >> "$TEST_DIR/calls"
 [ "$#" = 5 ] && [ "$1 $2 $3 $4" = "run --no-auto-retry -- apply" ] || exit 2
 [ -f "$TEST_DIR/claims/$DIGEST.jsonl" ]
 [ "$(/bin/cat "$5")" = "plan-$unit" ]
+if [ "$unit" = d ] && [ -n "${MUTATE:-}" ]; then echo "$MUTATE" > "$TEST_DIR/changed"; fi
 if [ "$unit" = d ] && [ -n "${REPLACE:-}" ]; then echo replaced > "$TEST_DIR/bundle/a/plan.bin"; fi
 if [ "$unit" = "${FAIL:-}" ]; then
   echo 'private output'
@@ -42,7 +67,9 @@ fi
         for unit in ["a", "b", "c", "d"] {
             let path = dir.join("bundle").join(unit);
             fs::create_dir_all(&path).unwrap();
-            fs::write(path.join("plan.bin"), format!("plan-{unit}")).unwrap();
+            if unit == "d" {
+                fs::write(path.join("plan.bin"), "plan-d").unwrap();
+            }
             let root = dir.join("root").join(unit);
             fs::create_dir_all(&root).unwrap();
             fs::copy(
@@ -51,6 +78,17 @@ fi
             )
             .unwrap();
         }
+        let units = ["a", "b", "c"].map(|u| serde_json::json!({"working-directory": u}));
+        let cell = serde_json::json!({"units": units});
+        let plan = Command::new(env!("CARGO_BIN_EXE_terragrunt-dag"))
+            .current_dir(&dir)
+            .env("PATH", &dir)
+            .env("TEST_DIR", &dir)
+            .args(["plan", "root", "--bundle", "bundle", "--capture-inputs", "--cell", &cell.to_string()])
+            .output()
+            .unwrap();
+        assert!(plan.status.success(), "{plan:?}");
+        assert!(!format!("{plan:?}").contains("private"));
         Self {
             _tmp: tmp,
             dir,
@@ -63,6 +101,7 @@ fi
             .env("PATH", &self.dir)
             .env("TEST_DIR", &self.dir)
             .env_remove("FAIL")
+            .env_remove("MUTATE")
             .env_remove("REPLACE")
             .args([action, "root", "--bundle", "bundle", "--revision", "source", "--tree", "tree", "--target", "test"]);
         cmd
@@ -186,7 +225,7 @@ fn even_an_approved_digest_requires_matching_context_and_valid_time() {
         ("tree", Value::from("other")),
         ("revision", Value::from("other")),
         ("target", Value::from("other")),
-        ("version", Value::from(2)),
+        ("version", Value::from(1)),
         ("created", Value::from(u64::MAX)),
         ("expires", Value::from(0)),
         ("units", serde_json::json!([])),
@@ -294,4 +333,69 @@ fn verification_returns_the_manifest_and_leaves_the_approval_unclaimed() {
     fixture.rejected(&mut verify(&digest));
     fs::write(fixture.dir.join("bundle/b/plan.bin"), "plan-b").unwrap();
     assert!(fixture.apply(&digest).output().unwrap().status.success());
+}
+
+#[test]
+fn changed_or_unreadable_inputs_stop_only_the_affected_branch_and_consume_the_claim() {
+    for mode in ["changed", "missing", "unreadable", "invalid", "malformed"] {
+        let fixture = Fixture::new();
+        let digest = fixture.seal();
+        let output = fixture.apply(&digest).env("MUTATE", mode).output().unwrap();
+        assert!(!output.status.success(), "{mode}");
+        let rows = events(&output);
+        assert_eq!(rows[2], ("b".into(), "replan_required".into()));
+        assert_eq!(rows[4], ("c".into(), "applied".into()));
+        assert_eq!(rows[5], ("a".into(), "blocked".into()));
+        assert_eq!(fs::read_to_string(fixture.dir.join("calls")).unwrap(), "d\nc\n");
+        for secret in ["private-old", "private-new", "private render"] {
+            assert!(!format!("{output:?}").contains(secret));
+        }
+        assert!(!fixture.apply(&digest).output().unwrap().status.success());
+        assert_eq!(fs::read_to_string(fixture.dir.join("calls")).unwrap(), "d\nc\n");
+        let journal = fs::File::open(fixture.dir.join(format!("claims/{digest}.jsonl"))).unwrap();
+        let report = Command::new(env!("CARGO_BIN_EXE_terragrunt-dag"))
+            .args(["report", "--journal", "--expected", "4"])
+            .stdin(journal)
+            .output()
+            .unwrap();
+        assert!(report.status.success());
+        let rendered: Value = serde_json::from_slice(&report.stdout).unwrap();
+        assert_eq!(rendered["ok"], false);
+        assert!(rendered["summary"].as_str().unwrap().contains("2 blocked"));
+        assert!(rendered.to_string().contains("replan and review"));
+        assert!(!rendered.to_string().contains("private"));
+    }
+}
+
+#[test]
+fn dependent_plans_must_have_a_matching_stamp_at_seal_only() {
+    let fixture = Fixture::new();
+    let stamp = fixture.dir.join("bundle/b/inputs.json");
+    let original = fs::read(&stamp).unwrap();
+    assert!(!String::from_utf8_lossy(&original).contains("private"));
+    fs::remove_file(&stamp).unwrap();
+    fixture.rejected(fixture.command("seal-plans").args(["--ttl-seconds", "600"]));
+    symlink("../a/inputs.json", &stamp).unwrap();
+    fixture.rejected(fixture.command("seal-plans").args(["--ttl-seconds", "600"]));
+    fs::remove_file(&stamp).unwrap();
+    fs::copy(fixture.dir.join("bundle/a/inputs.json"), &stamp).unwrap();
+    fixture.rejected(fixture.command("seal-plans").args(["--ttl-seconds", "600"]));
+    fs::write(&stamp, original).unwrap();
+    let digest = fixture.seal();
+    fs::remove_file(stamp).unwrap();
+    let manifest = fs::read_to_string(fixture.dir.join("bundle/manifest.json")).unwrap();
+    assert!(!manifest.contains("private"));
+    assert!(fixture.apply(&digest).output().unwrap().status.success());
+}
+
+#[test]
+fn a_manifest_cannot_omit_a_dependent_input_digest() {
+    let fixture = Fixture::new();
+    fixture.seal();
+    let mut manifest: Value =
+        serde_json::from_slice(&fs::read(fixture.dir.join("bundle/manifest.json")).unwrap()).unwrap();
+    let mut units = manifest["units"].take();
+    units[1].as_object_mut().unwrap().remove("inputs_sha256");
+    let digest = fixture.change_manifest("units", units);
+    fixture.rejected(&mut fixture.apply(&digest));
 }

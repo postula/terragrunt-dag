@@ -1,6 +1,7 @@
 //! Seal and consume reviewed Terragrunt plans using the discovered project order.
 
 use super::DiscoveredProjects;
+use super::inputs::{self, Render};
 use super::report::{JournalEvent, Status};
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
@@ -55,13 +56,15 @@ struct Unit {
     dir: String,
     dependencies: Vec<String>,
     sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inputs_sha256: Option<String>,
 }
 
 fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(super) fn sha256(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut hex = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {
@@ -85,14 +88,20 @@ impl Inputs {
         let bundle = self.validate(&graph)?;
         let path = bundle.join("manifest.json");
         let created = now()?;
+        let mut units = read_units(&graph, &bundle, None)?;
+        for unit in &mut units {
+            if !unit.dependencies.is_empty() {
+                unit.inputs_sha256 = Some(inputs::sealed_digest(&bundle.join(&unit.dir), &unit.sha256)?);
+            }
+        }
         let manifest = Manifest {
-            version: 1,
+            version: manifest_version(&units),
             revision: self.revision.clone(),
             tree: self.tree.clone(),
             target: self.target.clone(),
             created,
             expires: created.checked_add(ttl).ok_or("TTL overflow")?,
-            units: read_units(&graph, &bundle, None)?,
+            units,
         };
         let bytes = serde_json::to_vec_pretty(&manifest)?;
         File::create_new(path)?.write_all(&bytes)?;
@@ -123,7 +132,7 @@ impl Inputs {
             return Err("Manifest digest differs from approval".into());
         }
         let manifest: Manifest = serde_json::from_slice(&bytes)?;
-        if manifest.version != 1
+        if manifest.version != manifest_version(&manifest.units)
             || manifest.revision != self.revision
             || manifest.tree != self.tree
             || manifest.target != self.target
@@ -131,13 +140,31 @@ impl Inputs {
             return Err("Manifest version, revision, tree or target mismatch".into());
         }
         let mut snapshots = Vec::new();
-        if manifest.units != read_units(graph, &bundle, Some(&mut snapshots))? {
+        let mut actual = read_units(graph, &bundle, Some(&mut snapshots))?;
+        for (unit, reviewed) in actual.iter_mut().zip(&manifest.units) {
+            if !unit.dependencies.is_empty() {
+                // Input values are checked only after the prerequisites have completed.
+                if !reviewed.inputs_sha256.as_deref().is_some_and(inputs::valid_digest) {
+                    return Err("Missing input digest. Generate and review fresh plans".into());
+                }
+                unit.inputs_sha256.clone_from(&reviewed.inputs_sha256);
+            }
+        }
+        if manifest.units != actual {
             return Err("Unit selection, dependencies or plan checksum changed".into());
         }
         if !manifest.valid_at(now()?) {
             return Err("Plan expired or not yet valid".into());
         }
         Ok((manifest, snapshots))
+    }
+}
+
+fn manifest_version(units: &[Unit]) -> u8 {
+    if units.iter().any(|unit| !unit.dependencies.is_empty()) {
+        2
+    } else {
+        1
     }
 }
 
@@ -183,6 +210,7 @@ fn read_units(
             dir: unit_name(project.dir),
             dependencies: project.dependencies.into_iter().map(unit_name).collect(),
             sha256: sha256(&bytes),
+            inputs_sha256: None,
         });
     }
     Ok(units)
@@ -223,6 +251,13 @@ fn consume(
         let status = if unit.dependencies.iter().any(|dep| !applied.contains(dep)) {
             Status::Blocked
         } else if !manifest.valid_at(now()?) {
+            Status::Expired
+        } else if let Some(expected) = &unit.inputs_sha256
+            && Render::read(&root.join(&unit.dir)).and_then(|render| render.digest()).as_ref().ok() != Some(expected)
+        {
+            Status::ReplanRequired
+        } else if !manifest.valid_at(now()?) {
+            // Resolving dependency outputs can take the plan past its deadline.
             Status::Expired
         } else {
             // State persistence failures can dump raw state on either stream.
